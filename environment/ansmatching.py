@@ -87,6 +87,17 @@ API_URL = "https://openrouter.ai/api/v1/chat/completions"
 MATCHER_MAX_TOKENS = 4096
 
 
+def matcher_sampling(model: str) -> Dict[str, Any]:
+    """Sampling settings for a matcher call.
+
+    Claude models on OpenRouter don't accept temperature (they run at 1), so we state 1
+    and ask for low reasoning effort. Other models (DeepSeek, local vLLM) keep temperature 0.
+    """
+    if model.startswith("anthropic/"):
+        return {"temperature": 1.0, "max_tokens": MATCHER_MAX_TOKENS, "reasoning": {"effort": "low"}}
+    return {"temperature": 0.0, "max_tokens": MATCHER_MAX_TOKENS}
+
+
 async def _async_openrouter_chat(
     client,
     model: str,
@@ -442,7 +453,7 @@ class AnswerMatcher:
         started = time.perf_counter()
         duration = 0.0
         try:
-            response, usage = self.inference.chat(messages, {"temperature": 0.0, "max_tokens": MATCHER_MAX_TOKENS})
+            response, usage = self.inference.chat(messages, matcher_sampling(getattr(self.inference, "model", "")))
         finally:
             duration = time.perf_counter() - started
             self._record_timing(duration, usage.get("cost", 0))
@@ -531,11 +542,13 @@ class AnswerMatcher:
             return [r for r in results]
 
         started = time.perf_counter()
+        model = self._resolve_model()
         responses = run_async(async_batch_openrouter_chat(
             api_key=self._resolve_api_key(),
-            model=self._resolve_model(),
+            model=model,
             message_batches=pending_messages,
             max_concurrency=max_concurrency,
+            **matcher_sampling(model),
         ))
         batch_duration = time.perf_counter() - started
 
@@ -667,7 +680,7 @@ class AnswerMatcher:
         started = time.perf_counter()
         duration = 0.0
         try:
-            response_text, usage = self.inference.chat(messages, {"temperature": 0.0, "max_tokens": MATCHER_MAX_TOKENS})
+            response_text, usage = self.inference.chat(messages, matcher_sampling(getattr(self.inference, "model", "")))
         finally:
             duration = time.perf_counter() - started
             self._record_timing(duration, usage.get("cost", 0))
