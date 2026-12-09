@@ -130,7 +130,7 @@ Recommended Futuresim settings:
     "resolution_end": "2026-03-28",
     "articles_base": "/path/to/articles",
     "matching": "openrouter",
-    "matcher": "deepseek/deepseek-v3.2",
+    "matcher": "anthropic/claude-haiku-5.5",
     "matcher_api_key_env": "OPENROUTER_API_KEY",
     "enable_hybrid_search": true,
     "hybrid_search": {

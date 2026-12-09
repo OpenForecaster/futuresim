@@ -53,7 +53,7 @@ class LogScorer(BaseScorer):
         
         If ground_truth doesn't match any outcome, P = 0 (clamped to min_prob).
         """
-        prob = self._get_matched_prob(pred, ground_truth, matcher, **kwargs)
+        prob = pred.outcomes.get(self._get_matched_outcome(pred, ground_truth, matcher, **kwargs), 0.0)
         clamped = max(self.min_prob, min(self.max_prob, prob))
         return math.log(clamped)
 
