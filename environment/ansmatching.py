@@ -9,7 +9,7 @@ Supports async batch matching via ``batch_is_equivalent`` / ``warmup_cache``
 to parallelise OpenRouter calls (up to ``max_concurrency`` at a time).
 """
 
-from typing import List, Dict, Optional, Callable, Tuple
+from typing import Any, List, Dict, Optional, Callable, Tuple
 import asyncio
 import atexit
 import json
@@ -81,6 +81,11 @@ def parse_find_match_response(response_text: str, existing_outcomes: List[str]) 
 
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
+# Output budget for every matcher call. Haiku 5.5 thinks by default on OpenRouter and its
+# hidden reasoning counts against max_tokens: at the old 10/50 tokens, hard pairs (name
+# order, partial names) came back empty with finish=length and were scored as misses.
+MATCHER_MAX_TOKENS = 4096
+
 
 async def _async_openrouter_chat(
     client,
@@ -88,8 +93,9 @@ async def _async_openrouter_chat(
     messages: List[Dict[str, str]],
     semaphore: asyncio.Semaphore,
     temperature: float = 0.0,
-    max_tokens: int = 50,
+    max_tokens: int = MATCHER_MAX_TOKENS,
     max_retries: int = 3,
+    reasoning: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, dict]:
     """Single async OpenRouter chat completion with retries and concurrency control.
 
@@ -102,6 +108,8 @@ async def _async_openrouter_chat(
         "max_tokens": max_tokens,
         "usage": {"include": True},
     }
+    if reasoning is not None:
+        payload["reasoning"] = dict(reasoning)
 
     max_retries = min(3, max(1, int(max_retries)))
     last_error: Optional[BaseException] = None
@@ -139,7 +147,8 @@ async def async_batch_openrouter_chat(
     message_batches: List[List[Dict[str, str]]],
     max_concurrency: int = 300,
     temperature: float = 0.0,
-    max_tokens: int = 50,
+    max_tokens: int = MATCHER_MAX_TOKENS,
+    reasoning: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, dict]]:
     """Fire many OpenRouter chat calls concurrently.
 
@@ -152,6 +161,7 @@ async def async_batch_openrouter_chat(
         max_concurrency: Max concurrent requests (semaphore size).
         temperature: Sampling temperature.
         max_tokens: Max output tokens.
+        reasoning: Optional OpenRouter unified reasoning configuration.
 
     Returns:
         List of (response_text, usage_dict) in the same order as input.
@@ -171,7 +181,15 @@ async def async_batch_openrouter_chat(
         timeout=120.0, headers=headers, limits=limits
     ) as client:
         tasks = [
-            _async_openrouter_chat(client, model, msgs, sem, temperature, max_tokens)
+            _async_openrouter_chat(
+                client,
+                model,
+                msgs,
+                sem,
+                temperature,
+                max_tokens,
+                reasoning=reasoning,
+            )
             for msgs in message_batches
         ]
         return list(await asyncio.gather(*tasks))
@@ -360,7 +378,7 @@ class AnswerMatcher:
             pass
 
     def _normalize(self, outcome: str) -> str:
-        """Normalize outcome for exact match comparison."""
+        """Normalize outcome strings for cache keys."""
         return outcome.strip().lower()
 
     def _make_cache_key(
@@ -385,10 +403,6 @@ class AnswerMatcher:
         """
         pred_norm = self._normalize(predicted)
         truth_norm = self._normalize(ground_truth)
-
-        # Exact match
-        if pred_norm == truth_norm:
-            return True
 
         cache_key = self._make_cache_key(pred_norm, truth_norm, question_id, question_title)
         if cache_key in self._cache:
@@ -428,7 +442,7 @@ class AnswerMatcher:
         started = time.perf_counter()
         duration = 0.0
         try:
-            response, usage = self.inference.chat(messages, {"temperature": 0.0, "max_tokens": 10})
+            response, usage = self.inference.chat(messages, {"temperature": 0.0, "max_tokens": MATCHER_MAX_TOKENS})
         finally:
             duration = time.perf_counter() - started
             self._record_timing(duration, usage.get("cost", 0))
@@ -487,7 +501,7 @@ class AnswerMatcher:
         Each *item* is ``(predicted, ground_truth, question_id, question_title)``.
         Returns a list of booleans in the same order.
 
-        Calls that are already cached or are exact matches skip the API.
+        Calls that are already cached skip the API (identical strings still go to the LLM).
         """
         results: List[Optional[bool]] = [None] * len(items)
         pending_indices: List[int] = []
@@ -497,9 +511,6 @@ class AnswerMatcher:
         for i, (predicted, ground_truth, qid, qtitle) in enumerate(items):
             pred_norm = self._normalize(predicted)
             truth_norm = self._normalize(ground_truth)
-            if pred_norm == truth_norm:
-                results[i] = True
-                continue
             cache_key = self._make_cache_key(pred_norm, truth_norm, qid, qtitle)
             if cache_key in self._cache:
                 self._cache_hit_count += 1
@@ -587,8 +598,6 @@ class AnswerMatcher:
         for predicted, ground_truth, qid, qtitle in items:
             pred_norm = self._normalize(predicted)
             truth_norm = self._normalize(ground_truth)
-            if pred_norm == truth_norm:
-                continue
             cache_key = self._make_cache_key(pred_norm, truth_norm, qid, qtitle)
             legacy_key = (pred_norm, truth_norm, str(qid) if qid else "None")
             if cache_key not in self._cache and legacy_key not in self._cache:
@@ -612,7 +621,7 @@ class AnswerMatcher:
         """Extract the model name from the inference provider."""
         if hasattr(self.inference, 'model'):
             return self.inference.model
-        return "deepseek/deepseek-v3.2"
+        return "anthropic/claude-haiku-5.5"
 
     def find_match(self, candidate: str, existing_outcomes: List[str],
                    question_id: str = None, question_title: str = None) -> Optional[str]:
@@ -658,7 +667,7 @@ class AnswerMatcher:
         started = time.perf_counter()
         duration = 0.0
         try:
-            response_text, usage = self.inference.chat(messages, {"temperature": 0.0, "max_tokens": 50})
+            response_text, usage = self.inference.chat(messages, {"temperature": 0.0, "max_tokens": MATCHER_MAX_TOKENS})
         finally:
             duration = time.perf_counter() - started
             self._record_timing(duration, usage.get("cost", 0))
