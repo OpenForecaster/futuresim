@@ -41,6 +41,11 @@ class HarnessBackend:
     # with the full task as the user prompt (active_memory{,2}, warmup,
     # static_search).
     fresh_session_modes = False
+    # Reaches the MCP server over loopback HTTP instead of a stdio command.
+    mcp_over_http = False
+    # The sandbox binds the whole agent dir at its host path instead of
+    # exposing a few entries of it at the neutral /agent.
+    agent_dir_at_host_path = False
     # Extra (bwrap flag, name) entries of the agent dir the sandbox exposes.
     exposed_files: Tuple[Tuple[str, str], ...] = ()
 
@@ -112,7 +117,7 @@ class HarnessBackend:
                 "network_isolation": bool(self.config.network_isolation),
                 "sandbox_proc_mode": self.config.sandbox_proc_mode,
             }, f, indent=2)
-        # Prompts run to kilobytes.
+        # Prompts (and prime_agent's inlined system prompt) run to kilobytes.
         logger.info("Starting %s%s%s: %s", self.name,
                     " [sandboxed]" if self.config.sandbox else "",
                     " [net-isolated]" if self.config.network_isolation else "",

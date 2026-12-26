@@ -68,6 +68,7 @@ _internal_dir: Path = Path(".")  # Driver coordination (state.json, signals/)
 _search_handler = None       # Set by _ensure_search()
 _search_tool = None           # Set by _ensure_search()
 _today_predictions: list = []
+_state_mtime: float = 0.0    # state.json mtime at last load; see _reload_state_if_new_day
 _search_cutoff_days: int = 0
 _search_initialized: bool = False
 _cli_args = None              # Parsed CLI args, used by _ensure_search()
@@ -96,7 +97,9 @@ _cumulative: dict = {}
 def _reload_state() -> None:
     """Re-read state.json from internal dir and update search handler date."""
     global _state, _today_predictions, _session_touched_qids, _session_forecast_qids
+    global _state_mtime
     _state = _read_json(_internal_dir / "state.json")
+    _state_mtime = (_internal_dir / "state.json").stat().st_mtime
     # A server restarted mid-day (harness relaunch or resume) picks up the
     # day's earlier submissions from the backup submit_forecasts writes.
     backup = _internal_dir / "signals" / f"submissions_{_state.get('current_date')}.json"
@@ -106,6 +109,33 @@ def _reload_state() -> None:
     if _search_handler is not None:
         search_date = _state.get("search_current_date") or _state["current_date"]
         _search_handler.set_date(_parse_date(search_date))
+
+
+def _reload_state_if_new_day() -> None:
+    """Pick up the driver's per-day state.json rewrite.
+
+    Only for the respawn-per-day backends. prime_agent talks to a single
+    long-lived http server, so without this it serves day-1 state for the whole
+    run — writing signals/ under the first day's date, where
+    the driver never looks again, and rejecting questions that opened later.
+    (codex respawns the server itself each day, so this is a no-op there.)
+
+    Backends that block inside next_day() must NOT reload here: their driver
+    writes the new state.json while that call is still parked, and the correct
+    synchronization point is the continue signal it is waiting on.
+    """
+    global _state_mtime
+    if not _state.get("next_day_returns_immediately"):
+        return
+    state_path = _internal_dir / "state.json"
+    if not state_path.exists():
+        return
+    mtime = state_path.stat().st_mtime
+    if mtime == _state_mtime:
+        return
+    _state_mtime = mtime
+    if _read_json(state_path).get("current_date") != _state.get("current_date"):
+        _reload_state()
 
 
 def _build_new_articles_message(previous_date: Optional[date], current_date: Optional[date]) -> str:
@@ -329,6 +359,7 @@ def search_news(
         from_date: Optional earliest article date (YYYY-MM-DD).
         to_date: Optional latest article date (YYYY-MM-DD). Capped to sim date.
     """
+    _reload_state_if_new_day()
     with contextlib.redirect_stdout(sys.stderr):
         _ensure_search()
 
@@ -358,6 +389,7 @@ def submit_forecasts(question_id: str, outcomes: dict[str, float]) -> str:
         question_id: The qid of the question to predict on.
         outcomes: A dict mapping outcome strings to probabilities, e.g. {"Yes": 0.7, "No": 0.3}. Must sum to <= 1.0.
     """
+    _reload_state_if_new_day()
     if _memory_tools_enabled and _memory_phase_active:
         return (
             "Error: you are in the memory-update phase. Do not submit more forecasts now; "
@@ -431,6 +463,7 @@ def next_day() -> str:
     You may call this after submitting forecasts, or with zero forecasts if you choose not to update today.
     """
     global _memory_phase_active
+    _reload_state_if_new_day()
     cur_date = _state["current_date"]
 
     if _memory_tools_enabled and not _memory_phase_active:
@@ -658,6 +691,12 @@ def main():
                         help="Register MCP memory tools (mem_add/update/delete + memory_retrieve/new/update/delete) "
                              "for prompt_mode='active_memory2'. Persists workspace/memory/{date}/{mem.csv,meta.yaml} "
                              "on next_day and chmods the snapshot read-only.")
+    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio",
+                        help="MCP transport. stdio is the default (claude_code/opencode/codex spawn the "
+                             "server as a child). streamable-http serves over HTTP for harnesses that only "
+                             "accept remote MCP servers (prime_agent).")
+    parser.add_argument("--http-port", type=int, default=0,
+                        help="Port to bind when --transport streamable-http.")
     args = parser.parse_args()
     if args.config_file:
         config_path = Path(args.config_file)
@@ -701,7 +740,12 @@ def main():
                 mcp.remove_tool(tool_name)
 
     # Start the MCP server IMMEDIATELY — heavy init happens on first tool call.
-    mcp.run()
+    if args.transport == "streamable-http":
+        mcp.settings.host = "127.0.0.1"
+        mcp.settings.port = args.http_port
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":

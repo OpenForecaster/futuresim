@@ -41,7 +41,11 @@ class MinimalHarnessConfig:
     # anything else is routed through OpenRouter
     # configured in the workspace-local opencode.json.  When "codex", `model` is an OpenAI model id like "gpt-5.4"
     # and auth is copied from the user's ~/.codex login into a per-agent
-    # CODEX_HOME (see CodexBackend.home).
+    # CODEX_HOME (see CodexBackend.home). When "muse", `model` is a Muse CLI model id
+    # like "muse-wonder-full-1.0", authed by the user's `muse login` (see
+    # MuseBackend.home). When "agy", `model` is a Google Antigravity CLI slug like
+    # "gemini-4-argon-high" (the suffix is the effort), authed by the user's
+    # agy Google login (see AgyBackend.home).
     harness_backend: str = "claude_code"
     opencode_path: str = "opencode"
     # Reasoning effort for the opencode backend (OpenRouter route, or a native
@@ -55,8 +59,20 @@ class MinimalHarnessConfig:
     # `options` block; see OpencodeBackend.write_config.
     opencode_reasoning_effort: str = ""
     codex_path: str = "codex"
-    # Codex reasoning effort: "none" | "minimal" | "low" | "medium" | "high" |
-    # "xhigh" ("xhigh" is its max for gpt-5.x).
+    # Meta's Muse CLI. Must name the versioned binary
+    # (~/.local/bin/muse-bin-<version>), not the ~/.local/bin/muse bash
+    # launcher: MuseBackend.home copies the binary per agent, because the launcher's
+    # self-update deletes every other muse-bin-* in place.
+    muse_path: str = "muse"
+    # Muse contributor mode: Meta serves the "-contributor" variant of the
+    # model and may use the run's content for product improvement.
+    muse_contributor_mode: bool = False
+    # Google's Antigravity CLI. Name the pinned binary (~/.local/bin/agy-<version>):
+    # AgyBackend.home copies it per agent, and auto-update is disabled by env.
+    agy_path: str = "agy"
+    # Codex/Muse reasoning effort. Codex: "none" | "minimal" | "low" |
+    # "medium" | "high" | "xhigh" ("xhigh" is its max for gpt-5.x). Muse
+    # (`--effort`): minimal|low|medium|high|xhigh|max.
     reasoning_effort: str = "high"
     # Claude Code effort level passed via `--effort`. Recognized values:
     # "low" | "medium" | "high" | "xhigh" | "max" | "ultracode".
@@ -67,6 +83,9 @@ class MinimalHarnessConfig:
     # Remove Codex's sub-agent tools (spawn_agent, send_message, ...). GPT-6.x
     # gets them from its model-catalog entry, so see CodexBackend.start.
     codex_disable_subagents: bool = False
+    # Deny agy's multi-agent tools (run_workflow, invoke_subagent, swarm, ...)
+    # with a PreToolUse hook; see AgyBackend.start.
+    agy_disable_subagents: bool = False
     # When true and harness_backend == "codex", resume codex's thread on each
     # subsequent simulation day via `codex exec resume <thread_id>` instead of
     # spawning a fresh `codex exec`. The model keeps yesterday's reasoning in
@@ -81,6 +100,46 @@ class MinimalHarnessConfig:
     codex_base_url: str = ""
     # Env var codex reads the gateway key from; the driver populates it below.
     codex_api_key_env: str = "OPENROUTER_API_KEY"
+    # ── dsh (DeepSeek Harness) backend ─────────────────────────────────
+    # `dsh --profile headless "<task>"` answers one task and exits. By default
+    # this backend starts one task per simulation day; dsh_persistent can keep
+    # the initial task open across blocking next_day calls. Everything
+    # deployment-specific — model route, forecast MCP server, tool gating — is
+    # a single YAML patch overlay passed with `--patch`
+    # (see DshBackend.write_patch), so nothing is written to the shared profile.
+    dsh_path: str = "dsh"
+    # OpenAI-compatible gateway for the model route. dsh ships a first-party
+    # `deepseek-official` adapter that needs no base URL, but we have no
+    # DeepSeek key, so runs go through OpenRouter's chat-completions endpoint
+    # via the generic pi-ai adapter instead.
+    dsh_base_url: str = "https://openrouter.ai/api/v1"
+    dsh_api_key_env: str = "OPENROUTER_API_KEY"
+    # Key for dsh_base_url. Empty => fall back to openrouter_api_key, which is
+    # right only while the gateway is OpenRouter; a direct provider (z.ai,
+    # DeepSeek) needs its own key resolved by the driver.
+    dsh_api_key: str = ""
+    # Reasoning dialect pi-ai decodes the response stream with. The endpoint
+    # URL is not one pi-ai recognizes, so it cannot infer this. Supported:
+    # openai, deepseek, openrouter, together, zai, qwen, string-thinking,
+    # ant-ling (SUPPORTED_THINKING_FORMATS in dsh-llm-pi-ai/lib/index.js).
+    dsh_thinking_format: str = "deepseek"
+    # Reasoning effort for the route: off|minimal|low|medium|high|xhigh|max
+    # (THINKING_LEVELS in dsh-llm-pi-ai). Empty => send nothing and let the
+    # provider default stand, which is what every dsh run before this did.
+    # A hand-declared model carries no reasoning metadata, so pi-ai treats it
+    # as non-reasoning unless the profile declares the levels it offers; see
+    # DshBackend.write_patch for the two fields that have to move together.
+    dsh_reasoning_effort: str = ""
+    # Keep one dsh headless process and one model-visible turn alive across
+    # simulation days. next_day() blocks until the driver advances the date,
+    # then returns the refreshed state/reminders inside that same turn. False
+    # preserves the existing fresh dsh session per day behavior.
+    dsh_persistent: bool = False
+    # dsh ships no runtime of its own. PATH differs between the submit host and
+    # the Condor execute nodes (which put a node 12 on it), so name the
+    # interpreter explicitly rather than resolving it at spawn time. Empty =>
+    # whatever `node` PATH finds.
+    dsh_node_path: str = ""
     # When true and harness_backend == "claude_code", relaunch claude with
     # `--resume <session_id>` instead of a fresh `-p "Begin forecasting..."`.
     # session_id is captured from the last system/init line of an existing
@@ -88,6 +147,24 @@ class MinimalHarnessConfig:
     # restart). When no prior stdout/session_id is found, falls back to a fresh
     # spawn — so this flag is safe to leave on for new runs.
     claude_code_resume: bool = False
+    # ── prime_agent backend ────────────────────────────────────────────
+    # prime-agent's only tool is a persistent IPython kernel, so the forecast
+    # MCP server is not exposed as native tools: it is declared as an HTTP MCP
+    # integration and imported into the kernel (`await forecast.next_day()`).
+    # prime-agent's host drops non-HTTP MCP entries, which is why the server
+    # runs in streamable-http mode for this backend only.
+    # Path to the launcher inside prime-agent's bundled node install
+    # (<install>/bin/prime-agent); the bundled node and cli.js are derived
+    # from it so the system node is never used.
+    prime_agent_path: str = "prime-agent"
+    # Reasoning level: off|minimal|low|medium|high|xhigh|max.
+    prime_agent_thinking: str = "max"
+    # Provider id from prime-agent's registry (e.g. "zai" for GLM).
+    prime_agent_provider: str = ""
+    # Provider key and the env var prime-agent reads it from (see prime-agent
+    # docs/providers.md, e.g. ZAI_API_KEY). Passed via env, never argv.
+    prime_agent_api_key: str = ""
+    prime_agent_api_key_env: str = ""
     # Optional: opencode reads OPENROUTER_API_KEY from env.  When set here, we
     # pass it into the subprocess environment instead of inheriting.
     openrouter_api_key: str = ""

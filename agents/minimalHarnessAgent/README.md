@@ -72,6 +72,10 @@ defaults:
 | `claude_code` | `backends/claude_code.py` | Claude Code |
 | `codex` | `backends/codex.py` | Codex CLI (`codex exec`), relaunched each day |
 | `opencode` | `backends/opencode.py` | OpenCode |
+| `prime_agent` | `backends/prime_agent.py` | prime-agent, MCP over loopback HTTP, relaunched each day |
+| `dsh` | `backends/dsh.py` | dsh (optionally one persistent session, `dsh_persistent`) |
+| `muse` | `backends/muse.py` | Muse CLI, relaunched each day |
+| `agy` | `backends/agy.py` | Antigravity CLI |
 
 A backend subclasses `HarnessBackend` and owns only CLI-specific behavior:
 
@@ -79,7 +83,8 @@ A backend subclasses `HarnessBackend` and owns only CLI-specific behavior:
 - `resume()`: relaunch after the CLI exited before `next_day`
 - `after_day()`: copy transcripts out of node-local scratch
 - `sandbox_mounts()` / `install_binds()`: what the sandbox must expose
-- class flags: `returns_immediately`, `fresh_session_modes`, `exposed_files`
+- class flags: `returns_immediately`, `fresh_session_modes`,
+  `mcp_over_http`, `agent_dir_at_host_path`, `exposed_files`
 
 Shared Futuresim semantics belong in `agent.py` or a mixin, not in one
 backend, unless the behavior is truly backend-specific. To add a harness,
