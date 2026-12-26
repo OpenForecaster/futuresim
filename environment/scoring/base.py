@@ -16,6 +16,11 @@ from dataclasses import dataclass, field
 from datetime import date
 
 
+def normalize_outcome(s: str) -> str:
+    """Normalize outcome strings for matcher-free comparison (lowercase, no spaces)."""
+    return s.lower().replace(" ", "").strip()
+
+
 @dataclass
 class DailyPrediction:
     """A single prediction made by an agent on a specific day."""
@@ -92,6 +97,30 @@ class QuestionResult:
     aggregate_at_resolution: Dict[str, float]
 
 
+def matched_outcomes(
+    pred: DailyPrediction,
+    ground_truth: str,
+    matcher=None,
+    question_id: str = None,
+    question_title: str = None,
+) -> List[str]:
+    """
+    Listed outcomes that match the ground truth. With a matcher, every outcome goes to the
+    LLM (no exact-string shortcut, even for identical strings). If the LLM matches none of
+    them, or there is no matcher (e.g. Metaculus), fall back to normalized exact comparison.
+    """
+    llm_matches = [
+        outcome for outcome in pred.outcomes
+        if matcher and matcher.is_equivalent(outcome, ground_truth,
+                                             question_id=question_id, question_title=question_title,
+                                             match_type="check_guess")
+    ]
+    return llm_matches or [
+        outcome for outcome in pred.outcomes
+        if normalize_outcome(outcome) == normalize_outcome(ground_truth)
+    ]
+
+
 class BaseScorer(ABC):
     """
     Abstract base class for scoring functions.
@@ -147,42 +176,21 @@ class BaseScorer(ABC):
         else:
             return 100 * (avg_others - my_score)
     
-    def _get_matched_prob(
-        self, 
-        pred: DailyPrediction, 
-        ground_truth: str, 
+    def _get_matched_outcome(
+        self,
+        pred: DailyPrediction,
+        ground_truth: str,
         matcher=None,
         question_id: str = None,
         question_title: str = None
-    ) -> float:
+    ) -> Optional[str]:
         """
-        Get the probability the agent assigned to the ground truth outcome.
-        Uses answer matching if provided, otherwise normalized string comparison.
+        Return the listed outcome credited as the ground truth, or None if nothing matches.
+        Among ``matched_outcomes`` the highest-probability one wins (so mass split across
+        spellings of the truth is credited at its largest piece).
         """
-        # Helper for normalized comparison (lowercase, no spaces)
-        def normalize(s: str) -> str:
-            return s.lower().replace(" ", "").strip()
-        
-        # Direct match first
-        if ground_truth in pred.outcomes:
-            return pred.outcomes[ground_truth]
-        
-        # Try answer matching (LLM-based)
-        if matcher:
-            for outcome, prob in pred.outcomes.items():
-                if matcher.is_equivalent(outcome, ground_truth,
-                                         question_id=question_id, question_title=question_title,
-                                         match_type="check_guess"):
-                    return prob
-        else:
-            # Exact matching with normalization (lowercase + no spaces)
-            truth_norm = normalize(ground_truth)
-            for outcome, prob in pred.outcomes.items():
-                if normalize(outcome) == truth_norm:
-                    return prob
-        
-        # No match - agent didn't predict this outcome
-        return 0.0
+        matches = matched_outcomes(pred, ground_truth, matcher, question_id, question_title)
+        return max(matches, key=pred.outcomes.get, default=None)
 
 
 def compute_aggregate(predictions: List[DailyPrediction]) -> Dict[str, float]:

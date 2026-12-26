@@ -302,7 +302,7 @@ Closest-reproduction task spec:
     "output_base": "/path/writable/by/the/ors-server",
     "agent_id": "minimalHarness_gpt-55_001",
     "matching": "openrouter",
-    "matcher": "deepseek/deepseek-v3.2",
+    "matcher": "anthropic/claude-haiku-5.5",
     "matcher_max_concurrency": 32,
     "matcher_api_key_env": "OPENROUTER_API_KEY"
   },
@@ -548,7 +548,7 @@ The recommended evaluation setup uses answer matching with OpenRouter:
 {
   "futuresim": {
     "matching": "openrouter",
-    "matcher": "deepseek/deepseek-v3.2",
+    "matcher": "anthropic/claude-haiku-5.5",
     "matcher_api_key_env": "OPENROUTER_API_KEY"
   }
 }

@@ -9,12 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
-from .scoring.base import BaseScorer, DailyPrediction
-
-
-def normalize_outcome(s: str) -> str:
-    """Normalize outcome strings for deterministic exact matching."""
-    return s.lower().replace(" ", "").strip()
+from .scoring.base import BaseScorer, DailyPrediction, matched_outcomes, normalize_outcome
 
 
 def is_top_choice_correct(
@@ -38,18 +33,7 @@ def is_top_choice_correct(
     if not best_outcome:
         return False
 
-    if matcher:
-        return bool(
-            matcher.is_equivalent(
-                best_outcome,
-                ground_truth,
-                question_id=question_id,
-                question_title=question_title,
-                match_type="check_guess",
-            )
-        )
-
-    return normalize_outcome(best_outcome) == normalize_outcome(ground_truth)
+    return best_outcome in matched_outcomes(pred, ground_truth, matcher, question_id, question_title)
 
 
 def truth_probability_mass(
@@ -63,51 +47,8 @@ def truth_probability_mass(
     if not pred or not pred.outcomes or not ground_truth:
         return 0.0
 
-    truth_norm = normalize_outcome(ground_truth)
-    prob_sum = 0.0
-    for outcome, prob in pred.outcomes.items():
-        if outcome == ground_truth:
-            is_match = True
-        elif matcher:
-            is_match = bool(
-                matcher.is_equivalent(
-                    outcome,
-                    ground_truth,
-                    question_id=question_id,
-                    question_title=question_title,
-                    match_type="check_guess",
-                )
-            )
-        else:
-            is_match = normalize_outcome(outcome) == truth_norm
-
-        if is_match:
-            prob_sum += prob
-
-    return prob_sum
-
-
-def _outcome_matches_truth(
-    outcome: str,
-    ground_truth: str,
-    matcher,
-    *,
-    question_id: Optional[str] = None,
-    question_title: Optional[str] = None,
-) -> bool:
-    if outcome == ground_truth:
-        return True
-    if matcher:
-        return bool(
-            matcher.is_equivalent(
-                outcome,
-                ground_truth,
-                question_id=question_id,
-                question_title=question_title,
-                match_type="check_guess",
-            )
-        )
-    return normalize_outcome(outcome) == normalize_outcome(ground_truth)
+    matches = matched_outcomes(pred, ground_truth, matcher, question_id, question_title)
+    return sum((pred.outcomes[outcome] for outcome in matches), 0.0)
 
 
 def accuracy_rank_bonus(
@@ -125,7 +66,7 @@ def accuracy_rank_bonus(
         (O - rank + 1) / O
 
     with ``rank`` in ``1..O`` (1 = highest probability). If no predicted outcome matches the
-    truth (exact or matcher), returns ``0.0``. Ties break deterministically by outcome string.
+    truth (see ``matched_outcomes``), returns ``0.0``. Ties break deterministically by outcome string.
     """
     if not pred.outcomes or not ground_truth:
         return 0.0
@@ -136,16 +77,8 @@ def accuracy_rank_bonus(
         return 0.0
 
     ranked = sorted(outcomes.items(), key=lambda kv: (-kv[1], kv[0]))
-    matching_ranks: List[int] = []
-    for rank, (outcome, _) in enumerate(ranked, start=1):
-        if _outcome_matches_truth(
-            outcome,
-            ground_truth,
-            matcher,
-            question_id=question_id,
-            question_title=question_title,
-        ):
-            matching_ranks.append(rank)
+    matches = matched_outcomes(pred, ground_truth, matcher, question_id, question_title)
+    matching_ranks = [rank for rank, (outcome, _) in enumerate(ranked, start=1) if outcome in matches]
     if not matching_ranks:
         return 0.0
     best_rank = min(matching_ranks)

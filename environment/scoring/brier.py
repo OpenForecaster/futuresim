@@ -6,7 +6,8 @@ Score = 1 - Σ(p_i - y_i)²
 Where:
 - Sum is over {named outcomes} ∪ {truth}
 - p_i = probability assigned (0 if outcome not named)
-- y_i = 1 if outcome is truth, 0 otherwise
+- y_i = 1 if outcome is truth, 0 otherwise. Every named outcome is matched against the
+  truth; if several match, only the highest-probability one gets y_i = 1.
 
 Properties:
 - Higher is better. **Skill = 1 − Brier** lies in **[-1, 1]** for a proper simplex distribution
@@ -45,32 +46,7 @@ class BrierScorer(BaseScorer):
         Score = 1 - Σ(p_i - y_i)² over {named outcomes} ∪ {truth}
         """
         brier = 0.0
-        
-        # Find which named outcome matches truth (if any)
-        matched_outcome = None
-        
-        # Helper for normalized comparison (lowercase, no spaces)
-        def normalize(s: str) -> str:
-            return s.lower().replace(" ", "").strip()
-        
-        truth_norm = normalize(ground_truth)
-        
-        if ground_truth in pred.outcomes:
-            matched_outcome = ground_truth
-        elif matcher:
-            # LLM-based semantic matching
-            for outcome in pred.outcomes:
-                if matcher.is_equivalent(outcome, ground_truth,
-                                         question_id=question_id, question_title=question_title,
-                                         match_type="check_guess"):
-                    matched_outcome = outcome
-                    break
-        else:
-            # Exact matching with normalization (lowercase + no spaces)
-            for outcome in pred.outcomes:
-                if normalize(outcome) == truth_norm:
-                    matched_outcome = outcome
-                    break
+        matched_outcome = self._get_matched_outcome(pred, ground_truth, matcher, question_id, question_title)
         
         # Sum over named outcomes
         for outcome, prob in pred.outcomes.items():
