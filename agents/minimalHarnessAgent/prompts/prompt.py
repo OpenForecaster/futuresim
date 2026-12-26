@@ -356,13 +356,43 @@ def _build_cadence_section(
     )
 
 
+# Names of the web search backends in prompts; any other backend is the news corpus.
+WEB_SEARCH_PROVIDERS = {
+    "brave": "Brave",
+    "exa": "Exa Snapshot",
+    "perplexity": "Perplexity Time Machine",
+    "parallel": "Parallel Lookback",
+}
+
+
 # ── Matches BasicAgent._search_results_description ──
 
 def _search_results_description(
     max_search_results: int = 5,
     chunk_tokens: int = 512,
+    search_backend: str = "",
+    max_exa_searches: Optional[int] = None,
     mention_embedding_model: bool = True,
 ) -> str:
+    backend = str(search_backend).strip().lower()
+    if backend == "brave":
+        return (
+            f"You have access to a search tool that returns up to {max_search_results} "
+            "date-filtered Brave LLM Context web results with extracted snippets."
+        )
+    if backend in ("exa", "perplexity", "parallel"):
+        # Enforced by mcp_server._charge_search; keep the two in sync.
+        budget = (
+            f" You can call it at most {max_exa_searches:,} times over the whole course of the run, "
+            "including calls made by subagents. Each result ends with the number of searches "
+            "remaining; searches that return an error do not count."
+            if max_exa_searches is not None
+            else ""
+        )
+        return (
+            f"You have access to a search tool that returns up to {max_search_results} "
+            f"date-capped {WEB_SEARCH_PROVIDERS[backend]} web results with extracted text.{budget}"
+        )
     extra_info = (
         "The search tool uses a hybrid approach to retrieve articles, combining both semantic similarity (through an embedding model) and keyword matching."
         if mention_embedding_model
@@ -399,6 +429,8 @@ def build_system_prompt(
     last_active_date=None,
     next_active_date=None,
     handholding_version: str = "v1",
+    search_backend: str = "",
+    max_exa_searches: Optional[int] = None,
     stage_articles: bool = True,
     predictions_files_available: bool = True,
     prompt_mode: str = "default",
@@ -449,20 +481,34 @@ def build_system_prompt(
     )
     data_notes = _get_data_notes()
 
-    search_results_desc = _search_results_description(mention_embedding_model=stage_articles)
+    provider = WEB_SEARCH_PROVIDERS.get(str(search_backend).strip().lower())
+    search_results_desc = _search_results_description(
+        search_backend=search_backend, max_exa_searches=max_exa_searches,
+        mention_embedding_model=stage_articles,
+    )
     # search_advice = f"You have access to a news article database which is updated **daily**. {search_results_desc} You can also access the articles directly in the articles/ directory."
-    search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    search_advice = (
+        f"You have access to date-capped {provider} web search through a search tool, "
+        "which you can use to find evidence for your forecasts."
+        if provider
+        else "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    )
     # Matches BasicAgent search_tool_line cutoff description.
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         cutoff_date = current_date - timedelta(days=search_cutoff_days) if hasattr(current_date, '__sub__') else current_date
         cutoff_desc = f"{_iso(cutoff_date)} (today - {search_cutoff_days} days)"
 
+    search_source = f"date-capped {provider} web results" if provider else "the news corpus"
     search_tool_line = (
-        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search the news corpus for evidence. "
+        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search {search_source} for evidence. "
         f"`to_date` is capped at {cutoff_desc}. {search_results_desc}\n"
     )
-    if stage_articles:
+    if provider:
+        native_web_rule = (
+            f"Native web access is disabled. Use `mcp__forecast__search_news` for date-capped {provider} web evidence."
+        )
+    elif stage_articles:
         native_web_rule = "No web access is available. Use `mcp__forecast__search_news` and articles/ for information."
     else:
         native_web_rule = "No web access is available. Use `mcp__forecast__search_news` for information."
@@ -578,19 +624,25 @@ def build_warmup_prompt(
     max_outcomes_per_question: int = 5,
     search_cutoff_days: int = 0,
     static_search_text: Optional[str] = None,
+    search_backend: str = "",
+    max_exa_searches: Optional[int] = None,
 ) -> str:
     """Focused one-question prompt for minimalHarness Codex warmup mode."""
     source_rules = _get_source_rules(source_name)
     scoring_section = _get_scoring_section(source_name, max_outcomes_per_question)
     submit_only = static_search_text is not None
 
-    search_results_desc = _search_results_description()
+    provider = WEB_SEARCH_PROVIDERS.get(str(search_backend).strip().lower())
+    search_results_desc = _search_results_description(
+        search_backend=search_backend, max_exa_searches=max_exa_searches
+    )
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         cutoff_date = current_date - timedelta(days=search_cutoff_days) if hasattr(current_date, "__sub__") else current_date
         cutoff_desc = f"{_iso(cutoff_date)} (today - {search_cutoff_days} days)"
+    search_source = f"date-capped {provider} web results" if provider else "the news corpus"
     search_tool_line = (
-        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search the news corpus for evidence. "
+        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search {search_source} for evidence. "
         f"`to_date` is capped at {cutoff_desc}. {search_results_desc}\n"
     )
     if submit_only:
@@ -610,9 +662,10 @@ Do not use search, article browsing, shell/file tools, or any other tools. Make 
         after_submit_rule = "After a successful forecast submission, stop; the harness will end this isolated question session."
     else:
         evidence_section = ""
+        tool_source = f"date-capped {provider} web search" if provider else "the date-capped news corpus"
         tools_section = f"""\
 ## TOOLS YOU SHOULD USE
-Use the MCP forecasting tools. Native web access is disabled; use only the date-capped news corpus.
+Use the MCP forecasting tools. Native web access is disabled; use only {tool_source}.
 {search_tool_line}- `mcp__forecast__submit_forecasts(question_id, outcomes)`: submit exactly one forecast for qid `{q.qid}`.
 """
         after_submit_rule = "After a successful forecast submission, stop; the harness will end this isolated question session."

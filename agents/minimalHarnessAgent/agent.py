@@ -43,6 +43,8 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
     ):
         super().__init__(agent_id)
         self.config = config
+        if not self.config.search_backend and str(self.config.search_db).strip().lower() == "brave":
+            self.config.search_backend = "brave"
         self.search_tool = search_tool
         # agent_dir is the top-level agent directory.
         # _internal_dir: driver/MCP coordination (signals, mcp_config, logs) — CC doesn't see this.

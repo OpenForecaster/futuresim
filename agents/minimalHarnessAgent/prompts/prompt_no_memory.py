@@ -15,7 +15,7 @@ note-taking or memory.
 from datetime import date, timedelta
 from typing import Optional
 
-from futuresim_agents.minimalHarnessAgent.prompts.prompt import _search_results_description
+from futuresim_agents.minimalHarnessAgent.prompts.prompt import WEB_SEARCH_PROVIDERS, _search_results_description
 
 
 def _iso(d) -> str:
@@ -204,6 +204,8 @@ def build_system_prompt(
     last_active_date=None,
     next_active_date=None,
     handholding_version: str = "v1",
+    search_backend: str = "",
+    max_exa_searches: Optional[int] = None,
     stage_articles: bool = True,
 ) -> str:
     if handholding_version not in HANDHOLDING_VERSIONS:
@@ -229,18 +231,31 @@ def build_system_prompt(
     )
     data_notes = _get_data_notes()
 
-    search_results_desc = _search_results_description()
-    search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    provider = WEB_SEARCH_PROVIDERS.get(str(search_backend).strip().lower())
+    search_results_desc = _search_results_description(
+        search_backend=search_backend, max_exa_searches=max_exa_searches
+    )
+    search_advice = (
+        f"You have access to date-capped {provider} web search through a search tool, "
+        "which you can use to find evidence for your forecasts."
+        if provider
+        else "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    )
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         cutoff_date = current_date - timedelta(days=search_cutoff_days) if hasattr(current_date, '__sub__') else current_date
         cutoff_desc = f"{_iso(cutoff_date)} (today - {search_cutoff_days} days)"
 
+    search_source = f"date-capped {provider} web results" if provider else "the news corpus"
     search_tool_line = (
-        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search the news corpus for evidence. "
+        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search {search_source} for evidence. "
         f"`to_date` is capped at {cutoff_desc}. {search_results_desc}\n"
     )
-    if stage_articles:
+    if provider:
+        native_web_rule = (
+            f"Native web access is disabled. Use `mcp__forecast__search_news` for date-capped {provider} web evidence."
+        )
+    elif stage_articles:
         native_web_rule = "No web access is available. Use `mcp__forecast__search_news` and articles/ for information."
     else:
         native_web_rule = "Native web access and local article files are disabled. Use `mcp__forecast__search_news` for information."
