@@ -1,0 +1,60 @@
+# Claude Code -> Thinking Machines Tinker (Inkling 2 Small, 256K serverless
+# inference ID) on aljazeera2026Q3v8. Mirrors the v8 DeepSeek-V4.1-Flash-1017
+# Claude Code runs (uncapped Exa, handholding v3, default prompt mode, sandbox +
+# network isolation, subagents allowed, Claude Code 2.1.170) apart from the
+# gateway and model.
+#
+# Tinker serves the Anthropic Messages API (beta) under .../anthropic/api; the
+# key comes from configs/tinker_api_key.py and tinker.thinkingmachines.dev is in
+# DEFAULT_EGRESS_ALLOWLIST. claude_effort "max" goes out as output_config.effort
+# "max", which Tinker treats as "xhigh". Claude Code 2.1.170 only auto-compacts
+# when CLAUDE_CODE_AUTO_COMPACT_WINDOW is set (claude_code_auto_compact_window);
+# without it the first two seeds overflowed Tinker's 262,144-token limit on day 0.
+# With 200000 (Claude Code's cap for non-Claude IDs) it compacts near 167K tokens.
+
+sim_name: "claude_code_aljazeera2026Q3v8_inkling2small_tinker_exa"
+
+start_date: "2026-07-01"
+end_date: "2026-09-30"
+resolution_start: "2026-07-01"
+resolution_end: "2026-09-30"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q3v8"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/exa_runs_Q3v8"
+
+search_backend: "exa"
+max_exa_searches: null
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "anthropic/claude-haiku-5.5"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+  anthropic_base_url: "https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api"
+  handholding_version: "v3"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 100
+
+agents:
+  - model: "thinkingmachines/Inkling-2-Small:peft:262144"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.170.
+    claude_code_path: "${CLAUDE_CODE_PATH}"
+    claude_code_auto_compact_window: 200000

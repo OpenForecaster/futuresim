@@ -1,0 +1,53 @@
+# Claude Code claude-opus-5 (max effort) on aljazeera2026Q2v38
+# (378 questions, Apr-Jun 2026 resolution window), handholding v1,
+# subagents disabled. The figure runs used Claude Code 2.1.170.
+#
+# Usage:
+#   python mpi_scripts/run_sim/submit_sim.py \
+#     --config configs/minimalHarness/aljazeera2026Q2/aljazeera2026Q2v38_opus5_v1.yaml --runs 1
+
+sim_name: "claude_code_aljazeera2026Q2v38_opus5_v1"
+
+start_date: "2026-04-01"
+end_date: "2026-06-28"
+resolution_start: "2026-04-01"
+resolution_end: "2026-06-28"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q2v38"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/final_runs_Q2v38"
+
+search_db: "${FSIM_SEARCH_DB}"
+embedding_model: "${FSIM_EMBEDDING_MODEL}"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "deepseek/deepseek-v3.2"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  handholding_version: "v1"
+  claude_code_disable_subagents: true
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 50
+
+agents:
+  - model: "claude-opus-5"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.170.
+    claude_code_path: "${CLAUDE_CODE_PATH}"

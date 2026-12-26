@@ -1,0 +1,51 @@
+# Claude Code claude-fable-5 (max effort) on aljazeeraQ12026v37 split.
+# Resolution dates in v37 range 2026-01-01 -> 2026-03-28, so end/resolution_end = 2026-03-28.
+#
+# Usage: python scripts/run_forecast_sim.py --config configs/minimalHarness/aljazeeraQ12026v37_fable5.yaml
+
+sim_name: "claude_code_aljazeeraQ12026v37_fable5"
+
+start_date: "2025-12-31"
+end_date: "2026-03-28"
+resolution_start: "2025-12-31"
+resolution_end: "2026-03-28"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeeraQ12026v37"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/final_runs_v37"
+
+search_db: "${FSIM_SEARCH_DB}"
+embedding_model: "${FSIM_EMBEDDING_MODEL}"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "deepseek/deepseek-v3.2"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  sandbox: true
+  network_isolation: true
+  handholding_version: "v1"
+  # Some Condor nodes reject `bwrap --proc`; host_ro keeps filesystem
+  # sandboxing intact while binding /proc read-only.
+  sandbox_proc_mode: "host_ro"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 50
+
+agents:
+  - model: "claude-fable-5"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.170.
+    claude_code_path: "${CLAUDE_CODE_PATH}"

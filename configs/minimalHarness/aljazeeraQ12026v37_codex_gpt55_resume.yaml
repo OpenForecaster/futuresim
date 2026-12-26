@@ -3,7 +3,7 @@
 # days. Resolution dates 2026-01-01 -> 2026-03-28 (331 questions).
 #
 # Usage:
-#   python scripts/test_basic_agent.py --config configs/minimalHarness/aljazeeraQ12026v37_codex_gpt55_resume.yaml
+#   python scripts/run_forecast_sim.py --config configs/minimalHarness/aljazeeraQ12026v37_codex_gpt55_resume.yaml
 
 sim_name: "codex_aljazeeraQ12026v37_gpt55_resume"
 
@@ -33,7 +33,9 @@ defaults:
   provider: "none"
   scaffold: "minimalHarness"
   harness_backend: "codex"
-  codex_path: "/home/nchandak/.local/bin/codex"
+  # The figure runs used Codex 0.125.0 (logged by one of the three seeds; the
+  # other two did not record it).
+  codex_path: "${CODEX_PATH}"
   reasoning_effort: "xhigh"
   codex_resume: true
   sandbox: true

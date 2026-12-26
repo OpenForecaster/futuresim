@@ -1,0 +1,81 @@
+# DeepSeek Harness (dsh) -> z.ai (GLM-5.3) on aljazeera2026Q2v38
+# (378 questions resolving Apr-Jun 2026).
+#
+# Pairs with aljazeera2026Q2v38_glm53.yaml (Claude Code -> z.ai, same model)
+# and aljazeera2026Q2v38_dsh_v4pro.yaml (dsh -> DeepSeek-V4-Pro), so the four
+# configs form a 2x2 over {harness} x {model} on identical questions.
+#
+# Routing: the model is reached through dsh's generic pi-ai adapter, declared
+# as a whole provider in the per-run --patch overlay (DshBackend.write_patch).
+# Two z.ai details matter and are not interchangeable:
+#   - baseURL must be the CODING-plan OpenAI-compatible endpoint. The general
+#     one (https://api.z.ai/api/paas/v4) rejects this key with
+#     `QUOTA: 429 {"code":"1113","message":"Insufficient balance ..."}` — the
+#     coding-plan subscription grants no quota there.
+#   - thinkingFormat must be `zai`, or pi-ai cannot decode the reasoning
+#     stream (SUPPORTED_THINKING_FORMATS in dsh-llm-pi-ai/lib/index.js).
+# Verified end to end: route resolves to fsim_gateway/glm-5.3, reasoning-chunks
+# and tool/call + tool/result all appear in the session log, exit 0.
+#
+# NOTE: the figure runs used dsh 0.1.0-rc.6, a developer preview whose README
+# warns of compatibility-breaking changes. Point DSH_PATH at a versioned
+# install so an upgrade cannot silently change a run mid-flight.
+#
+# NOTE: as of 2026-08-14 z.ai silently serves glm-5.3 for the glm-5.2 and
+# glm-5.1 model ids too, so only the glm-5.3 id is trustworthy today.
+#
+# Usage:
+#   python mpi_scripts/run_sim/submit_sim.py \
+#     --config configs/minimalHarness/aljazeera2026Q2/aljazeera2026Q2v38_dsh_glm53.yaml \
+#     --runs 2
+
+sim_name: "dsh_aljazeera2026Q2v38_glm53"
+
+start_date: "2026-04-01"
+end_date: "2026-06-28"
+resolution_start: "2026-04-01"
+resolution_end: "2026-06-28"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q2v38"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/final_runs_Q2v38"
+
+search_db: "${FSIM_SEARCH_DB}"
+embedding_model: "${FSIM_EMBEDDING_MODEL}"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "deepseek/deepseek-v3.2"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  harness_backend: "dsh"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+  handholding_version: "v3"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 35
+
+agents:
+  - model: "glm-5.3"
+    timeout_seconds: 86400
+    dsh_path: "${DSH_PATH}"
+    dsh_base_url: "https://api.z.ai/api/coding/paas/v4"
+    dsh_api_key_env: "ZAI_API_KEY"
+    dsh_thinking_format: "zai"
+    # dsh bundles no runtime and the Condor execute nodes only have node 12 on
+    # PATH, so name the interpreter explicitly. The figure runs used Node v22.23.2.
+    dsh_node_path: "${DSH_NODE_PATH}"
