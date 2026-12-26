@@ -72,6 +72,140 @@ You have full control over your workspace. You are free to create any files or d
 Your workspace is totally yours — use it however you want to maximize your performance."""
 
 
+def build_handholding_reminders(
+    handholding_version: str,
+    questions: list,
+    new_date,
+) -> list:
+    """Per-day nudges emitted when the simulation advances to `new_date`.
+
+    v2 reminds the agent that active questions can still be revised; v3 also
+    lists the ones resolving tomorrow. Shared because the two next_day
+    protocols deliver them differently: backends that block inside next_day
+    get them as that call's return value (mcp_server), while codex returns
+    early and is respawned, so its driver has to fold the text into the new
+    day's prompt instead.
+    """
+    if handholding_version not in ("v2", "v3"):
+        return []
+
+    parts = [
+        f"{len(questions)} question(s) are still active. Re-read market.csv, "
+        "scan today's news, and resubmit any forecast where new evidence "
+        "has shifted your view before calling next_day again. A forecast "
+        "is never \"done\" while its question is still active."
+    ]
+    if handholding_version == "v2":
+        return parts
+
+    tomorrow_iso = _iso(new_date + timedelta(days=1)) if new_date else None
+    imminent_qids = [
+        q.get("qid") for q in questions
+        if tomorrow_iso and q.get("resolution_date") == tomorrow_iso
+    ]
+    parts.append(
+        f"**IMPORTANT**: {len(imminent_qids)} question(s) resolve tomorrow ({tomorrow_iso}): "
+        f"{imminent_qids}. Make sure your prediction on each is up-to-date before calling next_day — "
+        "stale forecasts might hurt your performance."
+        if imminent_qids else
+        f"No questions resolve tomorrow ({tomorrow_iso}), but still scan for ones "
+        "resolving soon (check the resolution_date column in market.csv)."
+    )
+    return parts
+
+
+def build_feedback_recap(state: dict, cumulative: dict, previous_label: str, *, mutate: bool) -> str:
+    """Render AllQ-style resolved-question and cumulative-performance recap.
+
+    Shared like build_handholding_reminders: the MCP server returns it from
+    next_day, and the driver folds it into respawned backends' new-day prompt.
+    `cumulative` holds the caller's running totals across days (start with {});
+    mutate=True folds this call's newly resolved questions into it.
+    """
+    processed_qids = cumulative.setdefault("processed_qids", set())
+    events = state.get("resolution_events", [])
+    new_events = [
+        ev for ev in events
+        if ev.get("qid") not in processed_qids
+    ]
+    if not new_events:
+        return ""
+
+    lines = [f"## RESULTS SINCE YOUR LAST SESSION ({previous_label})", ""]
+    brier_sum = cumulative.get("brier_sum", 0.0)
+    tw_peer_sum = cumulative.get("tw_peer_sum", 0.0)
+    accuracy_count = cumulative.get("accuracy_count", 0)
+    resolved_count = cumulative.get("resolved_count", 0)
+
+    for ev in new_events:
+        qid = ev.get("qid", ev.get("question_id", "?"))
+        title = ev.get("title", "")
+        gt = ev.get("ground_truth", "?")
+        agents_data = ev.get("agents", {})
+        my_stats = None
+        for _, stats in agents_data.items():
+            if isinstance(stats, dict):
+                my_stats = stats
+                break
+
+        if my_stats:
+            brier = float(my_stats.get("brier", 0))
+            tw_peer = float(my_stats.get("tw_peer", 0))
+            best_outcome = my_stats.get("best_outcome", "?")
+            best_prob = float(my_stats.get("best_prob", 0))
+            is_accurate = my_stats.get("is_accurate", False)
+            brier_sum += brier
+            tw_peer_sum += tw_peer
+            resolved_count += 1
+            if is_accurate:
+                accuracy_count += 1
+
+            agent_preds = state.get("agent_predictions", {})
+            pred_dist = agent_preds.get(str(qid), {})
+            if pred_dist:
+                dist_items = sorted(pred_dist.items(), key=lambda kv: -kv[1])
+                dist_str = ", ".join(f"{o}: {p:.2f}" for o, p in dist_items)
+                dist_str = "{" + dist_str + "}"
+            else:
+                dist_str = f"{{{best_outcome}: {best_prob:.2f}}}"
+
+            lines.append(
+                f"- \"{title}\"\n"
+                f"  Your prediction distribution: {dist_str} | Truth: {gt}\n"
+                f"  Brier: {brier:+.2f} | TW-Score: {tw_peer:+.2f}"
+            )
+        else:
+            resolved_count += 1
+            lines.append(f"- \"{title}\" → {gt}")
+
+        if mutate:
+            processed_qids.add(qid)
+
+    active_count = len(state.get("questions", []))
+    denom = resolved_count + active_count
+    total_preds = state.get("total_predictions", 0)
+    if denom > 0:
+        avg_brier = brier_sum / denom
+        accuracy = accuracy_count / denom * 100
+        lines.extend([
+            "",
+            "## YOUR CUMULATIVE PERFORMANCE TILL TODAY",
+            f"- Total Predictions: {total_preds} ({resolved_count} resolved, {active_count} active)",
+            f"- accuracy: {accuracy:.1f}% | brier skill score: {avg_brier:.3f} | time weighted score: {tw_peer_sum:.2f}",
+            "  accuracy = fraction of ALL questions (resolved + active) where your top outcome matched the truth (0 credit for questions you did not predict or that have not resolved); "
+            "brier skill score = mean brier skill score across ALL questions (0 for questions you did not predict or that have not resolved); "
+            "time weighted score = sum of brier skill scores across all resolved questions, across all days you held your respective predictions",
+        ])
+
+    if mutate:
+        cumulative["brier_sum"] = brier_sum
+        cumulative["tw_peer_sum"] = tw_peer_sum
+        cumulative["accuracy_count"] = accuracy_count
+        cumulative["resolved_count"] = resolved_count
+
+    return "\n".join(lines)
+
+
 def _get_source_rules(source_name: str) -> str:
     del source_name
     return ""
@@ -165,7 +299,7 @@ def _build_cadence_section(
     next_active_date=None,
     imminent_qids: Optional[list] = None,
     handholding_version: str = "v1",
-    article_files_available: bool = True,
+    stage_articles: bool = True,
 ) -> str:
     """Matches BasicAgent._build_cadence_section template.
     HARNESS-SPECIFIC: The system prompt is written once for persistent modes,
@@ -205,7 +339,7 @@ def _build_cadence_section(
     trailing = f"{imminent_reminder}\n" if imminent_reminder else ""
     article_access = (
         "Articles are available via the search tool and in the articles/ directory. "
-        if article_files_available
+        if stage_articles
         else "News evidence is available via the search tool. "
     )
     return (
@@ -215,7 +349,8 @@ def _build_cadence_section(
         # every session and your memory (along with past predictions) is the
         # only information retained between sessions."
         "Your workspace files (memory/, scripts, notes) persist across days — use them to track reasoning and lessons learned. "
-        f"{article_access}"
+        + article_access
+        +
         f"Current date: {_iso(current_date)}. {next_text}\n"
         f"{trailing}\n"
     )
@@ -264,9 +399,9 @@ def build_system_prompt(
     last_active_date=None,
     next_active_date=None,
     handholding_version: str = "v1",
-    prompt_mode: str = "default",
-    article_files_available: bool = True,
+    stage_articles: bool = True,
     predictions_files_available: bool = True,
+    prompt_mode: str = "default",
     tool_prefix: str = "mcp__forecast__",
 ) -> str:
     if handholding_version not in HANDHOLDING_VERSIONS:
@@ -310,14 +445,11 @@ def build_system_prompt(
         last_active_date=last_active_date,
         next_active_date=next_active_date,
         handholding_version=handholding_version,
-        article_files_available=article_files_available,
+        stage_articles=stage_articles,
     )
     data_notes = _get_data_notes()
 
-    # Matches BasicAgent search_advice text verbatim.
-    search_results_desc = _search_results_description(
-        mention_embedding_model=article_files_available,
-    )
+    search_results_desc = _search_results_description(mention_embedding_model=stage_articles)
     # search_advice = f"You have access to a news article database which is updated **daily**. {search_results_desc} You can also access the articles directly in the articles/ directory."
     search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
     # Matches BasicAgent search_tool_line cutoff description.
@@ -326,11 +458,26 @@ def build_system_prompt(
         cutoff_date = current_date - timedelta(days=search_cutoff_days) if hasattr(current_date, '__sub__') else current_date
         cutoff_desc = f"{_iso(cutoff_date)} (today - {search_cutoff_days} days)"
 
-    # Matches BasicAgent search_tool_line text verbatim.
     search_tool_line = (
         f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search the news corpus for evidence. "
         f"`to_date` is capped at {cutoff_desc}. {search_results_desc}\n"
     )
+    if stage_articles:
+        native_web_rule = "No web access is available. Use `mcp__forecast__search_news` and articles/ for information."
+    else:
+        native_web_rule = "No web access is available. Use `mcp__forecast__search_news` for information."
+
+    predictions_workspace = (
+        "- predictions/ — Read-only record of your past submissions, one file per day as `predictions/YYYY-MM-DD.json`. Each file is a JSON list of `{\"question_id\": ..., \"outcomes\": {<outcome>: <prob>, ...}}` entries — the predictions you submitted that day. A new file appears after each `mcp__forecast__next_day`.\n"
+        if predictions_files_available
+        else ""
+    )
+    article_workspace = ""
+    if stage_articles:
+        article_workspace = """- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.
+  - Each line has fields: `title` (headline), `source` (publisher domain, e.g. "www.reuters.com"), `date_publish` (original publication date, YYYY-MM-DD), `url` (canonical article link), `content` (full article body text to read/grep), plus `id`, `date` (crawl date), `date_modify`.
+"""
+
     max_search_section = ""
     if prompt_mode == "max_search" and _iso(current_date) == _iso(start_date):
         max_search_section = """\
@@ -344,22 +491,6 @@ For each active question:
 
 Do not call `mcp__forecast__next_day` until this question-by-question research and first forecast submission pass is complete for all active questions. Track progress in memory/max_search_day0.md so that if context compaction occurs, you preserve this instruction, resume from the next unfinished qid, and continue the same exhaustive day-0 process.
 """
-    articles_workspace = (
-        "- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.\n"
-        "  - Each line has fields: `title` (headline), `source` (publisher domain, e.g. \"www.reuters.com\"), `date_publish` (original publication date, YYYY-MM-DD), `url` (canonical article link), `content` (full article body text to read/grep), plus `id`, `date` (crawl date), `date_modify`.\n"
-        if article_files_available
-        else ""
-    )
-    predictions_workspace = (
-        "- predictions/ — Read-only record of your past submissions, one file per day as `predictions/YYYY-MM-DD.json`. Each file is a JSON list of `{\"question_id\": ..., \"outcomes\": {<outcome>: <prob>, ...}}` entries — the predictions you submitted that day. A new file appears after each `mcp__forecast__next_day`.\n"
-        if predictions_files_available
-        else ""
-    )
-    information_rule = (
-        "Use `mcp__forecast__search_news` and articles/ for information."
-        if article_files_available
-        else "Use `mcp__forecast__search_news` for information."
-    )
 
     # ── Assemble prompt (matches BasicAgent._build_instructions order) ──
 
@@ -407,7 +538,7 @@ Column descriptions of the DataFrame (market.csv):
 
 ## Workspace:
 - market.csv — Read-only snapshot of all questions (refreshed each day).
-{articles_workspace}\
+{article_workspace}\
 {predictions_workspace}\
 - memory/ — Your persistent notes directory. Read and write freely. Files here persist across days. Use this to track reasoning, lessons learned, calibration notes, per-question research, and anything that helps you improve over time.
 
@@ -425,7 +556,7 @@ Column descriptions of the DataFrame (market.csv):
 
 
 ## Rules
-- No web access is available. {information_rule}
+- {native_web_rule}
 - market.csv is read-only. DO NOT modify it.
 - You can use Bash, Read, Write, Grep, Glob, and other tools freely in your workspace.
 - Always call `mcp__forecast__next_day()` before ending your turn. You may call it after submitting forecasts, or with zero forecasts if you choose not to forecast today.

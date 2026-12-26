@@ -89,3 +89,18 @@ vgcore.*
 # Plotting
 plots/
 reports/
+
+# Local API keys and tokens (loaded by scripts/run_forecast_sim.py and the
+# web search tools; never commit them)
+configs/azure_openai_config.py
+configs/brave_search_api.py
+configs/claude_code_auth_token.py
+configs/deepseek_api_key.py
+configs/exa_search_api.py
+configs/glm_api_key.py
+configs/meta_muse_api_key.py
+configs/openrouter_api_key.py
+configs/parallel_search_api.py
+configs/perplexity_search_api.py
+configs/qwen_api_key.py
+configs/tinker_api_key.py

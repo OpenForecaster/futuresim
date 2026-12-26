@@ -30,10 +30,13 @@ Usage (Multi-agent - config file):
 """
 
 import argparse
+import dataclasses
+import importlib
 import os
 import sys
 import json
 from datetime import datetime, date
+from typing import Any, Dict, List, Optional
 
 # Add project root to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -90,13 +93,23 @@ def _optional_int(value):
     return int(value)
 
 
-def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str) -> None:
+def _load_key(module: str, name: str, fallback_env: str = '') -> str:
+    """API key `name` from gitignored configs/<module>.py, else $name, else $fallback_env."""
+    try:
+        return getattr(importlib.import_module(f'configs.{module}'), name)
+    except (ImportError, AttributeError):
+        return os.environ.get(name, '') or os.environ.get(fallback_env, '')
+
+
+def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str, keep_notes: bool = False) -> None:
     """
     Prepare a new output directory for restarting a simulation from a specific day.
-    
+
     Copies:
     - actions.jsonl entries with sim_date < restart_day
     - Memory snapshots with date < restart_day
+    - Undated minimal-harness workspace notes, only when restart_day is the source's last day
+      or keep_notes is set (source agent did no work after restart_day, e.g. API quota failures)
     - Matcher cache (for efficiency)
     
     After this, you can use --resume on the new directory to continue.
@@ -119,6 +132,7 @@ def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str
         raise FileNotFoundError(f"Source actions.jsonl not found: {src_actions}")
     
     copied_count = 0
+    last_source_date = date.min
     with open(src_actions, 'r') as src, open(dst_actions, 'w') as dst:
         for line in src:
             try:
@@ -126,6 +140,7 @@ def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str
                 record_date_str = record.get("sim_date")
                 if record_date_str:
                     record_date = date.fromisoformat(record_date_str)
+                    last_source_date = max(last_source_date, record_date)
                     if record_date < restart_date:
                         dst.write(line)
                         copied_count += 1
@@ -150,6 +165,12 @@ def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str
                     os.path.join(output_dir, "agents", agent_name, "workspace", "memory"),
                     "workspace/memory",
                 ),
+                # Helper scripts the minimal-harness agent writes and references from MEMORY.md.
+                (
+                    os.path.join(src_agent_dir, "workspace", "scripts"),
+                    os.path.join(output_dir, "agents", agent_name, "workspace", "scripts"),
+                    "workspace/scripts",
+                ),
             )
 
             for src_memory_dir, dst_memory_dir, memory_label in memory_dirs:
@@ -158,37 +179,22 @@ def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str
 
                     for entry in os.listdir(src_memory_dir):
                         entry_path = os.path.join(src_memory_dir, entry)
-                        # Support all memory formats:
-                        #   plain:      YYYY-MM-DD.txt
-                        #   structured: YYYY-MM-DD.yaml
-                        #   active (old): YYYY-MM-DD.yaml + memo_YYYY-MM-DD.csv
-                        #   active (new): YYYY-MM-DD/ directory with mem.csv + meta.yaml
-                        if os.path.isdir(entry_path):
-                            # New directory format: memory/YYYY-MM-DD/
-                            try:
-                                dir_date = date.fromisoformat(entry)
-                                if dir_date < restart_date:
-                                    shutil.copytree(
-                                        entry_path,
-                                        os.path.join(dst_memory_dir, entry),
-                                        dirs_exist_ok=True,
-                                    )
-                            except ValueError:
-                                continue
-                        elif entry.endswith(".txt") or entry.endswith(".yaml"):
-                            try:
-                                file_date = date.fromisoformat(entry.rsplit(".", 1)[0])
-                                if file_date < restart_date:
-                                    shutil.copy(entry_path, os.path.join(dst_memory_dir, entry))
-                            except ValueError:
-                                continue
-                        elif entry.startswith("memo_") and entry.endswith(".csv"):
-                            try:
-                                file_date = date.fromisoformat(entry[len("memo_"):-len(".csv")])
-                                if file_date < restart_date:
-                                    shutil.copy(entry_path, os.path.join(dst_memory_dir, entry))
-                            except ValueError:
-                                continue
+                        # Dated snapshots: YYYY-MM-DD/ (active, new), YYYY-MM-DD.txt (plain),
+                        # YYYY-MM-DD.yaml (structured), memo_YYYY-MM-DD.csv (active, old).
+                        stem = entry.removeprefix("memo_")
+                        if not os.path.isdir(entry_path):
+                            stem = stem.rsplit(".", 1)[0]
+                        try:
+                            keep = date.fromisoformat(stem) < restart_date
+                        except ValueError:
+                            # Undated notes the minimal-harness agent keeps itself (MEMORY.md,
+                            # research/, ...) hold what it knew on the source run's last day, so
+                            # they are only safe when restarting from that day (e.g. after a crash).
+                            keep = memory_label.startswith("workspace/") and (keep_notes or restart_date >= last_source_date)
+                        if keep and os.path.isdir(entry_path):
+                            shutil.copytree(entry_path, os.path.join(dst_memory_dir, entry), dirs_exist_ok=True)
+                        elif keep:
+                            shutil.copy(entry_path, os.path.join(dst_memory_dir, entry))
 
                     print(f"  Copied {memory_label} for agent: {agent_name}")
 
@@ -212,7 +218,7 @@ def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str
                             continue
                 if copied:
                     print(f"  Copied timing stats for agent: {agent_name} ({copied} lines)")
-    
+
     # 2.5 Copy metrics history (before restart_day) if present.
     # Note: some runs have no CSV header; we filter by the first comma-delimited field.
     for metrics_name in ("daily_metrics.csv", "test_daily_metrics.csv"):
@@ -413,107 +419,94 @@ def create_agents_from_config(config: dict, args, output_dir: str, search_tool=N
         # and jump straight to agent creation.
         if scaffold == 'minimalHarness':
             from futuresim_agents.minimalHarnessAgent.agent import MinimalHarnessAgent, MinimalHarnessConfig
-            agent_id = f"minimalHarness_{model.replace('/', '_').replace('.', '')}_{i+1:03d}"
-            cc_search_cutoff = agent_def.get('search_cutoff_days', defaults.get('search_cutoff_days', getattr(args, 'search_cutoff_days', 0)))
-            cc_freeze_search_after_start = _as_bool(agent_def.get(
-                'freeze_search_after_start',
-                defaults.get('freeze_search_after_start', getattr(args, 'freeze_search_after_start', False))
-            ))
-            harness_backend = agent_def.get('harness_backend', defaults.get('harness_backend', 'claude_code'))
-            openrouter_api_key = ''
-            if harness_backend == 'opencode':
-                openrouter_api_key = os.environ.get('OPENROUTER_API_KEY', '')
-
-            anthropic_base_url = agent_def.get('anthropic_base_url', defaults.get('anthropic_base_url', ''))
-            anthropic_auth_token = agent_def.get('anthropic_auth_token', defaults.get('anthropic_auth_token', ''))
-            if anthropic_base_url and not anthropic_auth_token:
-                if 'z.ai' in anthropic_base_url:
-                    anthropic_auth_token = os.environ.get('GLM_API_KEY', '') or os.environ.get('ANTHROPIC_AUTH_TOKEN', '')
-                elif 'deepseek.com' in anthropic_base_url:
-                    anthropic_auth_token = os.environ.get('DEEPSEEK_API_KEY', '') or os.environ.get('ANTHROPIC_AUTH_TOKEN', '')
-                else:
-                    anthropic_auth_token = os.environ.get('ANTHROPIC_AUTH_TOKEN', '')
-            prompt_mode = str(agent_def.get('prompt_mode', defaults.get('prompt_mode', 'default')))
-            cc_config = MinimalHarnessConfig(
-                model=model,
-                search_backend=agent_def.get('search_backend', defaults.get('search_backend', getattr(args, 'search_backend', ''))),
-                search_db=getattr(args, 'search_db', '') or '',
-                embedding_model=getattr(args, 'embedding_model', '') or '',
-                search_type=agent_def.get('search_type', defaults.get('search_type', 'hybrid')),
-                search_cutoff_days=cc_search_cutoff,
-                openreward_search_url=getattr(args, 'openreward_search_url', '') or '',
-                openreward_fetch_url=getattr(args, 'openreward_fetch_url', '') or '',
-                freeze_search_after_start=cc_freeze_search_after_start,
-                resolution_guard=_optional_int(
-                    agent_def.get('resolution_guard', defaults.get('resolution_guard', getattr(args, 'resolution_guard', None)))
-                ),
-                articles_base=config.get('articles_base', os.environ.get('FSIM_ARTICLES_BASE', '')),
-                start_date=args.sim_start_date,
-                end_date=getattr(args, 'end_date', None),
-                timeout_seconds=int(agent_def.get('timeout_seconds', defaults.get('timeout_seconds', 7200))),
-                max_budget_usd=agent_def.get('max_budget_usd', defaults.get('max_budget_usd')),
-                claude_code_path=agent_def.get('claude_code_path', defaults.get('claude_code_path', 'claude')),
-                harness_backend=harness_backend,
-                opencode_path=agent_def.get('opencode_path', defaults.get('opencode_path', 'opencode')),
-                codex_path=agent_def.get('codex_path', defaults.get('codex_path', 'codex')),
-                reasoning_effort=agent_def.get('reasoning_effort', defaults.get('reasoning_effort', 'high')),
-                codex_resume=bool(agent_def.get('codex_resume', defaults.get('codex_resume', False))),
-                prompt_mode=prompt_mode,
-                # Active memory hardcodes the maximal-handholding shared sections
-                # (TW nudge + imminent reminder), so the recorded version is
-                # forced to v3 regardless of any YAML setting.
-                handholding_version=(
-                    "v3"
-                    if prompt_mode in ("active_memory", "active_memory2")
-                    else str(agent_def.get(
-                        'handholding_version',
-                        defaults.get('handholding_version', config.get('handholding_version', 'v1')),
-                    ))
-                ),
-                max_outcomes_per_question=int(agent_def.get(
-                    'max_outcomes_per_question',
-                    defaults.get('max_outcomes_per_question', config.get('max_outcomes_per_question', 5)),
-                )),
-                timegap_days=int(agent_def.get(
-                    'timegap_days',
-                    defaults.get('timegap_days', config.get('timegap_days', 1)),
-                )),
-                warmup_parallelism=int(agent_def.get(
-                    'warmup_parallelism',
-                    defaults.get('warmup_parallelism', config.get('warmup_parallelism', 1)),
-                )),
-                warmup_qids=list(agent_def.get(
-                    'warmup_qids',
-                    defaults.get('warmup_qids', config.get('warmup_qids', [])),
-                ) or []),
-                static_search_dir=agent_def.get(
-                    'static_search_dir',
-                    defaults.get('static_search_dir', config.get('static_search_dir', '')),
-                ),
-                static_search_max_results=int(agent_def.get(
+            # ':' (e.g. Tinker's "...:peft:262144") would split socat's
+            # UNIX-CONNECT:<path> address, and the MCP socket dir holds agent_id.
+            agent_id = f"minimalHarness_{model.replace('/', '_').replace('.', '').replace(':', '_')}_{i+1:03d}"
+            # Any MinimalHarnessConfig field can be set on the agent or under
+            # `defaults`. The first few also fall back to their CLI flag, the
+            # next ones to a top-level config key; the rest keep the dataclass
+            # default.
+            settings = {
+                **{k: getattr(args, k) for k in (
+                    'search_backend', 'search_cutoff_days', 'freeze_search_after_start', 'resolution_guard',
+                    'openreward_search_url', 'openreward_fetch_url',
+                ) if hasattr(args, k)},
+                **{k: config[k] for k in (
+                    'stage_articles', 'handholding_version', 'max_outcomes_per_question',
+                    'timegap_days', 'warmup_parallelism', 'warmup_qids', 'static_search_dir',
                     'static_search_max_results',
-                    defaults.get('static_search_max_results', config.get('static_search_max_results', 5)),
-                )),
-                claude_code_resume=bool(
-                    agent_def.get('claude_code_resume', defaults.get('claude_code_resume', False))
-                    or (args.resume and prompt_mode not in ("active_memory", "active_memory2"))
-                ),
-                openrouter_api_key=openrouter_api_key,
-                anthropic_base_url=anthropic_base_url,
-                anthropic_auth_token=anthropic_auth_token,
-                extra_flags=list(agent_def.get('extra_flags', defaults.get('extra_flags', []))),
-                sandbox=bool(agent_def.get('sandbox', defaults.get('sandbox', False))),
-                sandbox_proc_mode=str(agent_def.get('sandbox_proc_mode', defaults.get('sandbox_proc_mode', 'new'))),
-                network_isolation=bool(agent_def.get('network_isolation', defaults.get('network_isolation', False))),
-                egress_allowlist=list(agent_def.get('egress_allowlist', defaults.get('egress_allowlist', []))),
-                bootstrap_dir=str(agent_def.get('bootstrap_dir', defaults.get('bootstrap_dir', '')) or ''),
+                ) if k in config},
+                **defaults,
+                **agent_def,
+            }
+            # Coerce by field type, since YAML or ${ENV} expansion can give "false" or "7200".
+            convert = {
+                bool: _as_bool, int: int, Optional[int]: _optional_int,
+                str: lambda v: '' if v is None else str(v),
+                List[str]: lambda v: list(v or []), Dict[str, Any]: dict,
+            }
+            cc_config = MinimalHarnessConfig(**{
+                f.name: convert.get(f.type, lambda v: v)(settings[f.name])
+                for f in dataclasses.fields(MinimalHarnessConfig) if f.name in settings
+            })
+
+            # Set by the run, not per agent.
+            articles_base = config.get('articles_base', os.environ.get('FSIM_ARTICLES_BASE', ''))
+            cc_config.articles_base = articles_base
+            cc_config.search_db = getattr(args, 'search_db', '') or ''
+            cc_config.embedding_model = getattr(args, 'embedding_model', '') or ''
+            cc_config.start_date = args.sim_start_date
+            cc_config.end_date = getattr(args, 'end_date', None)
+            # Active memory hardcodes the maximal-handholding shared sections
+            # (TW nudge + imminent reminder), so the recorded version is
+            # forced to v3 regardless of any YAML setting.
+            cc_config.handholding_version = (
+                "v3" if cc_config.prompt_mode in ("active_memory", "active_memory2")
+                else str(settings.get('handholding_version', 'v1'))
             )
+            # --resume (and --restart_from, which sets args.resume) rejoins
+            # the logged Claude Code session only in "default" mode, the one
+            # mode where a session spans days. The others start a fresh
+            # session per day or question: no_memory must not inherit
+            # earlier days' conversation, and the claude_code backend
+            # rejects the flag for active_memory{,2}, warmup and static_search.
+            cc_config.claude_code_resume = bool(
+                cc_config.claude_code_resume or (args.resume and cc_config.prompt_mode == "default")
+            )
+
+            # API keys come from configs/*.py (or the env), picked by backend
+            # and base URL. A config may set only anthropic_auth_token itself.
+            backend, base_url = cc_config.harness_backend, cc_config.anthropic_base_url
+            cc_config.openrouter_api_key = (
+                _load_key('openrouter_api_key', 'OPENROUTER_API_KEY')
+                if backend in ('opencode', 'codex') or 'openrouter.ai' in base_url else ''
+            )
+            cc_config.tinker_api_key = (
+                _load_key('tinker_api_key', 'TINKER_API_KEY')
+                if (backend == 'opencode' and model.startswith('tinker/')) or 'thinkingmachines' in base_url else ''
+            )
+            cc_config.claude_code_oauth_token = (
+                _load_key('claude_code_auth_token', 'CLAUDE_CODE_OAUTH_TOKEN')
+                if backend == 'claude_code' and not base_url else ''
+            )
+            if base_url and not cc_config.anthropic_auth_token:
+                if 'z.ai' in base_url:
+                    cc_config.anthropic_auth_token = _load_key('glm_api_key', 'GLM_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
+                elif 'deepseek.com' in base_url:
+                    cc_config.anthropic_auth_token = _load_key('deepseek_api_key', 'DEEPSEEK_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
+                elif 'openrouter.ai' in base_url:
+                    cc_config.anthropic_auth_token = cc_config.openrouter_api_key
+                elif 'thinkingmachines' in base_url:
+                    cc_config.anthropic_auth_token = cc_config.tinker_api_key
+                else:
+                    cc_config.anthropic_auth_token = os.environ.get('ANTHROPIC_AUTH_TOKEN', '')
+
             agent = MinimalHarnessAgent(
                 agent_id=agent_id,
                 config=cc_config,
                 search_tool=search_tool,
                 agent_dir=os.path.join(output_dir, 'agents', agent_id),
-                articles_base=config.get('articles_base', os.environ.get('FSIM_ARTICLES_BASE', '')),
+                articles_base=articles_base,
             )
             agent.agent_output_dir = os.path.join(output_dir, 'agents', agent_id)
             agents.append(agent)
@@ -853,9 +846,9 @@ def main():
                        help="CUDA_VISIBLE_DEVICES for agent vLLM subprocesses. E.g. '0'")
     
     # Answer matching settings
-    parser.add_argument("--matching", choices=["exact", "openrouter", "vllm"], default="vllm",
+    parser.add_argument("--matching", choices=["exact", "openrouter", "vllm"], default="openrouter",
                        help="Answer matching mode: 'exact', 'openrouter', or 'vllm'")
-    parser.add_argument("--matcher", default=MATCHER_PATH,
+    parser.add_argument("--matcher", default="anthropic/claude-haiku-5.5",
                        help="Matcher model: OpenRouter model ID or VLLM model path")
     parser.add_argument("--matcher_max_concurrency", type=int, default=300,
                        help="Max concurrent OpenRouter answer-matcher requests during cache warmup (default 300)")
@@ -877,6 +870,8 @@ def main():
                        help="GPU memory fraction for matcher model (0.0-1.0, default 0.3)")
     parser.add_argument("--search_cutoff_days", type=int, default=0,
                        help="Days before current date to cutoff search results (default 0)")
+    parser.add_argument("--stage_articles", action=argparse.BooleanOptionalAction, default=True,
+                       help="Stage date-gated local articles in the minimalHarness workspace (default: on)")
     # Config file
     parser.add_argument("--config", help="Path to YAML configuration file to load arguments from")
     
@@ -887,7 +882,10 @@ def main():
     # Restart from specific day
     parser.add_argument("--restart_from", help="Directory of a previous run to restart from")
     parser.add_argument("--restart_from_day", help="Day to restart from (YYYY-MM-DD). Simulation re-runs from this day.")
-    
+    parser.add_argument("--restart_keep_notes", action="store_true",
+                        help="Copy undated minimal-harness workspace notes even when restarting before the source's "
+                             "last day. Only safe if the source agent did no work after restart_from_day.")
+
     # Parse CLI args first to get config path if provided
     args, remaining_argv = parser.parse_known_args()
     config = None
@@ -1097,7 +1095,7 @@ def main():
         
         # Prepare restart: copy truncated logs and memory
         print(f"Preparing restart from {args.restart_from} @ day {args.restart_from_day}...")
-        prepare_restart_directory(args.restart_from, args.restart_from_day, output_dir)
+        prepare_restart_directory(args.restart_from, args.restart_from_day, output_dir, keep_notes=args.restart_keep_notes)
         
         # Save new config with restart metadata
         save_config(output_dir, args, {
@@ -1418,13 +1416,14 @@ def main():
             from futuresim_agents.minimalHarnessAgent.agent import MinimalHarnessAgent, MinimalHarnessConfig
             cc_config = MinimalHarnessConfig(
                 model=model_name,
-                search_backend=getattr(args, 'search_backend', '') or '',
                 search_db=getattr(args, 'search_db', '') or '',
+                search_backend=getattr(args, 'search_backend', '') or '',
                 embedding_model=getattr(args, 'embedding_model', '') or '',
                 search_cutoff_days=getattr(args, 'search_cutoff_days', 0),
                 openreward_search_url=getattr(args, 'openreward_search_url', '') or '',
                 openreward_fetch_url=getattr(args, 'openreward_fetch_url', '') or '',
                 articles_base=getattr(args, 'articles_base', os.environ.get('FSIM_ARTICLES_BASE', '')),
+                stage_articles=getattr(args, 'stage_articles', True),
                 start_date=sim_start,
                 end_date=getattr(args, 'end_date', None),
             )

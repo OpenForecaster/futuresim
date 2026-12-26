@@ -50,7 +50,7 @@ def build_default_prompt(
         next_active_date=getattr(forecast_interface, "next_active_date", None),
         handholding_version=config.handholding_version,
         prompt_mode=config.prompt_mode,
-        article_files_available=mount_articles,
+        stage_articles=mount_articles,
         tool_prefix="mcp__openreward__",
     )
 

@@ -1,10 +1,8 @@
-"""Configuration for MinimalHarnessAgent backends."""
-
-from __future__ import annotations
+"""MinimalHarnessConfig and the shared harness constants."""
 
 from dataclasses import dataclass, field
 from datetime import date
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -12,42 +10,80 @@ class MinimalHarnessConfig:
     model: str = "claude-opus-4-6"
     timeout_seconds: int = 7200
     max_budget_usd: Optional[float] = None  # None = unconstrained
-    search_backend: str = ""  # ""/lancedb/openreward
     search_db: str = ""
+    # "" (LanceDB at search_db), "lancedb" or "openreward"; see
+    # mcp_server._ensure_search.
+    search_backend: str = ""
+    # OpenReward search endpoints; empty => FSIM_OPENREWARD_{SEARCH,FETCH}_URL
+    # or the public defaults.
+    openreward_search_url: str = ""
+    openreward_fetch_url: str = ""
     embedding_model: str = ""
     search_type: str = "hybrid"
     search_cutoff_days: int = 0
-    openreward_search_url: str = ""
-    openreward_fetch_url: str = ""
     freeze_search_after_start: bool = False
     # Warmup-only per-question current/search date:
     # effective_date = question.resolution_date - resolution_guard days.
     resolution_guard: Optional[int] = None
     articles_base: str = ""
+    # When false, do not expose the local news corpus in workspace/articles.
+    # Retrieval remains available through the configured search backend.
+    stage_articles: bool = True
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     claude_code_path: str = "claude"
     extra_flags: List[str] = field(default_factory=list)
-    # "claude_code" (default), "opencode", or "codex".  When "opencode", `model`
-    # should be a provider-qualified id like "deepseek/deepseek-v3.2" and the
-    # call is routed through OpenRouter configured in the workspace-local
-    # opencode.json.  When "codex", `model` is an OpenAI model id like "gpt-5.4"
-    # and auth is taken from the user's ~/.codex login (CODEX_HOME).
+    # A key of backends.BACKENDS (default "claude_code").  When "opencode", `model`
+    # should be a provider-qualified id like "deepseek/deepseek-v3.2". Providers
+    # in _OPENCODE_NATIVE_PROVIDERS (e.g. "opencode/..." for OpenCode Zen) use
+    # opencode's own catalog; "tinker/<tinker model id>" goes to Thinking
+    # Machines' Tinker OpenAI-compatible endpoint (key: tinker_api_key);
+    # anything else is routed through OpenRouter
+    # configured in the workspace-local opencode.json.  When "codex", `model` is an OpenAI model id like "gpt-5.4"
+    # and auth is copied from the user's ~/.codex login into a per-agent
+    # CODEX_HOME (see CodexBackend.home).
     harness_backend: str = "claude_code"
     opencode_path: str = "opencode"
+    # Reasoning effort for the opencode backend (OpenRouter route, or a native
+    # provider's `reasoningEffort` option, e.g. opencode/* Zen models):
+    # none|minimal|low|medium|high|xhigh|max. Empty => send nothing and let the
+    # provider default stand, which is what every opencode run before this did.
+    # This is NOT `--variant`: variants come from the models.dev catalog and
+    # every model we route (incl. stealth/ox-alpha) declares `variants: []`, so
+    # `--variant xhigh` has nothing to bind to and never reaches the wire.
+    # Delivering it takes the real OpenRouter provider package plus a model
+    # `options` block; see OpencodeBackend.write_config.
+    opencode_reasoning_effort: str = ""
     codex_path: str = "codex"
     # Codex reasoning effort: "none" | "minimal" | "low" | "medium" | "high" |
-    # "xhigh".  "xhigh" is the max level Codex accepts for gpt-5.x.
-    reasoning_effort: str = "xhigh"
+    # "xhigh" ("xhigh" is its max for gpt-5.x).
+    reasoning_effort: str = "high"
+    # Claude Code effort level passed via `--effort`. Recognized values:
+    # "low" | "medium" | "high" | "xhigh" | "max" | "ultracode".
+    claude_effort: str = "max"
+    # Disable Claude Code's Agent and Workflow tools so the model cannot launch
+    # subagents (CC 2.1.309 lists the Agent tool as "Task"; disallowing "Agent" removes it).
+    claude_code_disable_subagents: bool = False
+    # Remove Codex's sub-agent tools (spawn_agent, send_message, ...). GPT-6.x
+    # gets them from its model-catalog entry, so see CodexBackend.start.
+    codex_disable_subagents: bool = False
     # When true and harness_backend == "codex", resume codex's thread on each
     # subsequent simulation day via `codex exec resume <thread_id>` instead of
     # spawning a fresh `codex exec`. The model keeps yesterday's reasoning in
     # context (auto-compacted by codex when needed). Day 0 still spawns
     # normally; the thread_id is captured from the first session's stdout.
     codex_resume: bool = False
+    # Optional: route codex at an OpenAI-compatible gateway (e.g. OpenRouter)
+    # instead of the ~/.codex login, so non-OpenAI models can run in this
+    # harness. Codex takes the provider as config, not env, so this is emitted
+    # as `-c model_provider=...` overrides rather than a base-URL env var like
+    # the claude_code backend's ANTHROPIC_BASE_URL. Empty => default login.
+    codex_base_url: str = ""
+    # Env var codex reads the gateway key from; the driver populates it below.
+    codex_api_key_env: str = "OPENROUTER_API_KEY"
     # When true and harness_backend == "claude_code", relaunch claude with
     # `--resume <session_id>` instead of a fresh `-p "Begin forecasting..."`.
-    # session_id is captured from the first system/init line of an existing
+    # session_id is captured from the last system/init line of an existing
     # claude_code_stdout.jsonl (e.g., from a `--resume <output_dir>` env-level
     # restart). When no prior stdout/session_id is found, falls back to a fresh
     # spawn — so this flag is safe to leave on for new runs.
@@ -55,11 +91,34 @@ class MinimalHarnessConfig:
     # Optional: opencode reads OPENROUTER_API_KEY from env.  When set here, we
     # pass it into the subprocess environment instead of inheriting.
     openrouter_api_key: str = ""
+    # Key for opencode's tinker/* route, passed to opencode as TINKER_API_KEY.
+    tinker_api_key: str = ""
     # Optional: route Claude Code through a non-Anthropic backend (e.g. z.ai for
     # GLM) by setting ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN in the subprocess
     # env. Empty => default Anthropic endpoint.
     anthropic_base_url: str = ""
     anthropic_auth_token: str = ""
+    # Optional JSON object Claude Code merges into every API request body
+    # (CLAUDE_CODE_EXTRA_BODY), e.g. an OpenRouter `provider` routing block.
+    claude_code_extra_body: Dict[str, Any] = field(default_factory=dict)
+    # Claude Code 2.1.170 sends subagent requests with `thinking: disabled`
+    # unless the model is listed in the remote `clientDataCache.cedar_lagoon`
+    # (native Claude runs get it from Anthropic's bootstrap; gateway runs never
+    # do). Tinker rejects disabled thinking for Kimi-K3.1-Pro, so every Agent
+    # call failed. True seeds the model into that list in the per-agent
+    # .claude.json, so subagents (and compaction) keep the main thread's thinking.
+    claude_code_subagent_thinking: bool = False
+    # Passed as CLAUDE_CODE_AUTO_COMPACT_WINDOW. Claude Code 2.1.170 only runs
+    # its auto-compact check for a local session when this is set (or when
+    # remote feature flags enable it, which a gateway or sandboxed run never
+    # receives); without it a non-Claude model grows until the gateway rejects
+    # the prompt. Clamped by Claude Code to [100000, model window], 200K for
+    # non-Claude IDs.
+    claude_code_auto_compact_window: Optional[int] = None
+    # Long-lived Claude Code login from `claude setup-token`, passed as
+    # CLAUDE_CODE_OAUTH_TOKEN. Required for sandboxed runs on the native
+    # Anthropic endpoint, since the sandbox no longer mounts ~/.claude.
+    claude_code_oauth_token: str = ""
     # Prompt/session mode for harness backends.
     # - "default": existing behavior (AGENTS.md + 2-line "Begin forecasting..." per day,
     #   or codex_resume thread continuation).
@@ -80,8 +139,8 @@ class MinimalHarnessConfig:
     #   filesystem reads/writes. The MCP server owns an ActiveMemory instance,
     #   loads the prior day's memory at startup, and persists today's mem.csv +
     #   meta.yaml on next_day before the harness exits.
-    # - "max_search": normal default mode plus a day-0 instruction to research
-    #   every active question with targeted search before submitting.
+    # - "max_search": "default" plus a day-0 instruction to research every
+    #   active question with targeted search before submitting.
     prompt_mode: str = "default"
     # Handholding "stay-on-it" guidance level (orthogonal to prompt_mode):
     # - "v1": minimal (state before commit dadfc2f)
@@ -108,18 +167,21 @@ class MinimalHarnessConfig:
     # at the per-question effective search date.
     static_search_dir: str = ""
     static_search_max_results: int = 5
-    # When true, wrap the harness subprocess in bwrap. The CLI sees workspace,
-    # _internal_dir, harness runtime state, MCP/egress sockets, and OS dirs;
-    # the repo, raw search indices, datasets, sibling sim dirs, and most of
-    # /home stay invisible. Network is shared unless network_isolation=True.
-    # Articles are staged via hardlink instead of symlink (required: workspace
-    # and articles_base must be on the same filesystem).
+    # When true, wrap the harness subprocess in bwrap so the filesystem is
+    # restricted to just {workspace, the harness's own config
+    # from _internal_dir, harness runtime} plus /usr,/etc,/lib* (see
+    # _build_bwrap_cmd). state.json, search_db, articles_base, dataset path,
+    # sibling sim dirs, and /home (outside the harness' own state dirs) stay
+    # invisible. Network is kept via --share-net so Anthropic/OpenRouter +
+    # vLLM embedding server remain reachable. Articles are staged via hardlink
+    # instead of symlink (required: workspace and articles_base must be on the
+    # same filesystem). Supported for both claude_code and opencode backends.
     sandbox: bool = False
     # Procfs strategy for the bwrap sandbox.
     # - "new": current strict behavior; create a private PID namespace and a
     #   fresh procfs. This is preferred where the host allows procfs mounts.
-    # - "host_ro": keep filesystem isolation but bind the host/job /proc
-    #   read-only. This is less process-isolated, but works on Condor nodes
+    # - "host_ro": keep the private PID namespace but bind the host/job /proc
+    #   read-only (host process metadata is visible). Works on Condor nodes
     #   that reject `bwrap --proc`.
     sandbox_proc_mode: str = "new"
     # When true (requires sandbox=True), replace --share-net with --unshare-net
@@ -135,11 +197,16 @@ class MinimalHarnessConfig:
     egress_allowlist: List[str] = field(default_factory=list)
     # Path to a fixedWarmup directory containing {mem.csv, meta.yaml,
     # prediction.json}. When set, on the first act() the agent copies the
-    # memory files into workspace/memory/<prev_date>/ and pushes prediction.json
-    # into the env's histories with day=<prev_date> so market.csv shows
+    # memory files into workspace/memory/<prev_date>/ and pushes the
+    # predictions from prediction.json into the env's
+    # histories with day=<prev_date> so the workspace market.csv shows
     # my_prediction filled. <prev_date> = first sim day - 1. Used by the
     # active_memory mode to seed Day 1 from a prior agent's warmup output.
     bootstrap_dir: str = ""
+
+
+# Prompt modes that send the full day prompt to a fresh session each day.
+FULL_PROMPT_MODES = ("active_memory", "active_memory2", "warmup", "static_search")
 
 
 # Default allowlist covers the LLM provider endpoints used (or likely to be
@@ -159,11 +226,16 @@ DEFAULT_EGRESS_ALLOWLIST = [
     "*.openai.com:443",
     "chatgpt.com:443",
     "*.chatgpt.com:443",
+    # Azure OpenAI (regional resource and Cognitive Services hosts).
+    "*.openai.azure.com:443",
+    "*.cognitiveservices.azure.com:443",
     # OpenRouter (multi-provider gateway).
     "openrouter.ai:443",
     "*.openrouter.ai:443",
     # DeepSeek (direct API).
     "api.deepseek.com:443",
+    # Thinking Machines Tinker (OpenAI- and Anthropic-compatible inference).
+    "tinker.thinkingmachines.dev:443",
     # Zhipu / GLM (z.ai is the new domain; open.bigmodel.cn is the legacy one).
     "api.z.ai:443",
     "*.z.ai:443",

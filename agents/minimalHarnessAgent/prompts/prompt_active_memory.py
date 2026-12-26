@@ -122,6 +122,7 @@ def build_daily_prompt(
     timegap_days: int,
     new_articles_count: Optional[int] = None,
     imminent_qids: Optional[list] = None,
+    stage_articles: bool = True,
 ) -> str:
     """Build the per-day user prompt for codex active_memory mode.
 
@@ -162,6 +163,7 @@ def build_daily_prompt(
         next_active_date=next_active_date,
         imminent_qids=imminent_qids,
         handholding_version="v3",
+        stage_articles=stage_articles,
     )
     memory_section = _memory_section(
         last_active_date=last_active_date,
@@ -172,10 +174,7 @@ def build_daily_prompt(
     data_notes = _get_data_notes()
 
     search_results_desc = _search_results_description()
-    search_advice = (
-        "You have access to a news article database which is updated **daily** "
-        "through a search tool, that you can use to find evidence for your forecasts."
-    )
+    search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         from datetime import timedelta
@@ -218,18 +217,28 @@ def build_daily_prompt(
         data_notes,
     ])
 
+    native_tools = (
+        "You have access to native tools Bash/Read/Write/Edit/Grep etc. — use them to read market.csv, browse articles/, and read/write memory/."
+        if stage_articles
+        else "You have access to native tools Bash/Read/Write/Edit/Grep etc. — use them to read market.csv and read/write memory/. News research is available only through `mcp__forecast__search_news`; no local article files are staged."
+    )
     tools_section = (
         "## TOOLS AVAILABLE FOR YOUR USE\n"
         f"{search_tool_line}"
         "- `mcp__forecast__submit_forecasts(question_id, outcomes)`: submit exactly one forecast for exactly one question ID (`qid`).\n"
         "- `mcp__forecast__next_day()`: end the current session and proceed to the next one.\n"
-        "You have access to native tools Bash/Read/Write/Edit/Grep etc. — use them to read market.csv, browse articles/, and read/write memory/."
+        f"{native_tools}"
     )
 
+    article_workspace = (
+        "- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.\n"
+        if stage_articles
+        else ""
+    )
     workspace_section = (
         "## Workspace:\n"
         "- market.csv — Read-only snapshot of all questions (refreshed each day).\n"
-        "- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.\n"
+        f"{article_workspace}"
         "- memory/ — Your structured per-day notes directory (`memory/YYYY-MM-DD/{mem.csv, meta.yaml}`). Read prior days' files at the start of each session and write today's files before calling `mcp__forecast__next_day`."
     )
 

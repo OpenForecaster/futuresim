@@ -714,8 +714,12 @@ class SimulationEnvironment:
                 if error:
                     print(f"  [ERROR] Agent {agent_id} failed: {error}")
             
-    def _resolve_question(self, q: Question):
-        """Resolve a question and compute final scores."""
+    def _resolve_question(self, q: Question, log: bool = True):
+        """Resolve a question and compute final scores.
+
+        log=False skips the actions.jsonl record (used by replay.rescore, which
+        re-resolves questions that are already logged there).
+        """
         from .scoring import compute_snapshot_peer_scores
 
         history = self.prediction_histories.get(q.qid)
@@ -819,12 +823,13 @@ class SimulationEnvironment:
             else:
                 self.agent_wrong[agent_id] = self.agent_wrong.get(agent_id, 0) + 1
                 
-        self.logger.log_resolution(
-            self.current_date, q.qid, 
-            q.ground_truth_answer, result.agent_scores,
-            raw_brier=raw_brier_scores,
-            snapshot_peer=snapshot_peer_scores
-        )
+        if log:
+            self.logger.log_resolution(
+                self.current_date, q.qid,
+                q.ground_truth_answer, result.agent_scores,
+                raw_brier=raw_brier_scores,
+                snapshot_peer=snapshot_peer_scores
+            )
         self.resolution_events.append({
             "sim_date": str(self.current_date),
             "qid": q.qid,

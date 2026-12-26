@@ -7,12 +7,15 @@ taking notes are stripped:
 - The cadence section no longer mentions persistent workspace files.
 - The Workspace listing no longer mentions memory/.
 
-Backends should keep durable state changes flowing through forecast MCP
-submissions in this mode. The prompt does not suggest note-taking or memory.
+The Claude Code backend disallows Write/Edit tools in this mode. Bash/Read
+remain available for read-only inspection, and the prompt does not suggest
+note-taking or memory.
 """
 
 from datetime import date, timedelta
 from typing import Optional
+
+from futuresim_agents.minimalHarnessAgent.prompts.prompt import _search_results_description
 
 
 def _iso(d) -> str:
@@ -129,6 +132,7 @@ def _build_cadence_section(
     next_active_date=None,
     imminent_qids: Optional[list] = None,
     handholding_version: str = "v1",
+    stage_articles: bool = True,
 ) -> str:
     """Same as prompt.py._build_cadence_section but the persistent-workspace
     sentence is removed (no_memory mode does not advertise memory/notes)."""
@@ -162,22 +166,20 @@ def _build_cadence_section(
     else:
         imminent_reminder = ""
     trailing = f"{imminent_reminder}\n" if imminent_reminder else ""
+    article_access = (
+        "Articles are available via the search tool and in the articles/ directory. "
+        if stage_articles
+        else "News evidence is available only via the search tool; no local article files are staged. "
+    )
     return (
         "## UPDATE CADENCE\n"
         f"You have the chance to update your predictions every {timegap_days} day(s). "
         "Your current forecasts are shown in `market.csv` as `my_prediction` / `my_prediction_date`; "
         "**re-read market.csv each day, search the new articles for updates, and revise any forecast on a still-active question where new evidence has shifted your view**. A forecast is never \"done\" while its question is still active. "
-        "Articles are available via the search tool and in the articles/ directory. "
+        + article_access
+        +
         f"Current date: {_iso(current_date)}. {last_text}{next_text}\n"
         f"{trailing}\n"
-    )
-
-
-def _search_results_description(max_search_results: int = 5, chunk_tokens: int = 512) -> str:
-    extra_info = "The search tool uses a hybrid approach to retrieve articles, combining both semantic similarity (through an embedding model) and keyword matching."
-    return (
-        f"You have access to a search tool that returns up to {max_search_results} retrieved article chunks, "
-        f"each roughly {chunk_tokens} tokens long. {extra_info}"
     )
 
 
@@ -202,6 +204,7 @@ def build_system_prompt(
     last_active_date=None,
     next_active_date=None,
     handholding_version: str = "v1",
+    stage_articles: bool = True,
 ) -> str:
     if handholding_version not in HANDHOLDING_VERSIONS:
         raise ValueError(
@@ -222,11 +225,12 @@ def build_system_prompt(
         last_active_date=last_active_date,
         next_active_date=next_active_date,
         handholding_version=handholding_version,
+        stage_articles=stage_articles,
     )
     data_notes = _get_data_notes()
 
     search_results_desc = _search_results_description()
-    search_advice = f"You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         cutoff_date = current_date - timedelta(days=search_cutoff_days) if hasattr(current_date, '__sub__') else current_date
@@ -236,6 +240,18 @@ def build_system_prompt(
         f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search the news corpus for evidence. "
         f"`to_date` is capped at {cutoff_desc}. {search_results_desc}\n"
     )
+    if stage_articles:
+        native_web_rule = "No web access is available. Use `mcp__forecast__search_news` and articles/ for information."
+    else:
+        native_web_rule = "Native web access and local article files are disabled. Use `mcp__forecast__search_news` for information."
+
+    article_workspace = ""
+    read_targets = "market.csv"
+    if stage_articles:
+        article_workspace = """- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.
+  - Each line has fields: `title` (headline), `source` (publisher domain, e.g. "www.reuters.com"), `date_publish` (original publication date, YYYY-MM-DD), `url` (canonical article link), `content` (full article body text to read/grep), plus `id`, `date` (crawl date), `date_modify`.
+"""
+        read_targets += " and articles/"
 
     intro_sections = [
         f"You are a forecasting agent. Today is {current_date}. Your goal is to make accurate and calibrated predictions.",
@@ -278,8 +294,7 @@ Column descriptions of the DataFrame (market.csv):
 
 ## Workspace:
 - market.csv — Read-only snapshot of all questions (refreshed each day).
-- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.
-  - Each line has fields: `title` (headline), `source` (publisher domain, e.g. "www.reuters.com"), `date_publish` (original publication date, YYYY-MM-DD), `url` (canonical article link), `content` (full article body text to read/grep), plus `id`, `date` (crawl date), `date_modify`.
+{article_workspace}\
 
 
 ## SUBMISSION RULES
@@ -293,9 +308,9 @@ Column descriptions of the DataFrame (market.csv):
 
 
 ## Rules
-- No web access is available. Use `mcp__forecast__search_news` and articles/ for information.
+- {native_web_rule}
 - market.csv is read-only. DO NOT modify it.
-- You may use Bash/Read for read-only inspection of market.csv and articles/.
+- You may use Bash/Read for read-only inspection of {read_targets}.
 - You have no Write/Edit tools.
 - Always call `mcp__forecast__next_day()` before ending your turn. You may call it after submitting forecasts, or with zero forecasts if you choose not to forecast today.
 - Your job is to maximize your time-weighted score (TW-score).

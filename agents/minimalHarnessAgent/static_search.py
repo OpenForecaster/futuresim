@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-from futuresim_agents.basicAgent.search import SearchHandler
+from futuresim_agents.search_tools.handler import SearchHandler
 
 
 def safe_qid(qid: Any) -> str:
