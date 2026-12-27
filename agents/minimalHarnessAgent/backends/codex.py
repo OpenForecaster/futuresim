@@ -99,7 +99,8 @@ class CodexBackend(HarnessBackend):
             self.write_agents_md()
 
         # The ~/.local/bin/codex symlink is not inside the sandbox.
-        codex_bin = os.path.realpath(config.codex_path) if config.sandbox else config.codex_path
+        cli = config.codex_path
+        codex_bin = os.path.realpath(shutil.which(cli) or cli) if config.sandbox else cli
 
         common_args = [
             "-m", config.model,
@@ -247,7 +248,7 @@ class CodexBackend(HarnessBackend):
 
     def install_binds(self):
         # The npm install tree (node + vendored binary) beside ~/.local/bin/codex.
-        bin_real = os.path.realpath(self.config.codex_path)
+        bin_real = os.path.realpath(shutil.which(self.config.codex_path) or self.config.codex_path)
         if not os.path.exists(bin_real):
             return []
         install = os.path.dirname(os.path.dirname(bin_real))

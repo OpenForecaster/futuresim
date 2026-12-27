@@ -45,10 +45,11 @@ class PrimeAgentBackend(HarnessBackend):
         bundled cli.js. We exec the bundled node explicitly because cli.js uses
         syntax the system node on this cluster cannot parse.
         """
-        install = os.path.realpath(os.path.dirname(os.path.dirname(self.config.prime_agent_path)))
+        cli = shutil.which(self.config.prime_agent_path) or self.config.prime_agent_path
+        install = os.path.realpath(os.path.dirname(os.path.dirname(cli)))
         return (
             os.path.join(install, "bin", "node"),
-            os.path.realpath(self.config.prime_agent_path),
+            os.path.realpath(cli),
             self.internal_dir / "prime_agent",
         )
 
@@ -277,7 +278,8 @@ class PrimeAgentBackend(HarnessBackend):
         # (settings, skills, sessions, HOME) is under the agent dir, bound rw;
         # the shared ~/.prime/agent is never exposed.
         args = []
-        install = os.path.realpath(os.path.dirname(os.path.dirname(self.config.prime_agent_path)))
+        cli = shutil.which(self.config.prime_agent_path) or self.config.prime_agent_path
+        install = os.path.realpath(os.path.dirname(os.path.dirname(cli)))
         if os.path.exists(install):
             args.extend(["--ro-bind", install, install])
         # uv builds the kernel venv. It is prewarmed on the host, but bind it
