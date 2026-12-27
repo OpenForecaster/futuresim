@@ -73,7 +73,8 @@ vgcore.*
 .env
 .env.*
 !.env.example
-.agents/
+.agents/*
+!.agents/skills/
 .codex/
 .prime/
 .gemini/
