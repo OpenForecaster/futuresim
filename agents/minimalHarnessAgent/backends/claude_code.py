@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 from typing import Optional
 
 from futuresim_agents.minimalHarnessAgent.backends.base import HarnessBackend
@@ -53,7 +54,8 @@ class ClaudeCodeBackend(HarnessBackend):
         if not sid:
             self.session_log_offset = self.stdout_path.stat().st_size if self.stdout_path.exists() else 0
         # The ~/.local/bin/claude symlink is not inside the sandbox.
-        cmd = [os.path.realpath(config.claude_code_path) if config.sandbox else config.claude_code_path]
+        cli = config.claude_code_path
+        cmd = [os.path.realpath(shutil.which(cli) or cli) if config.sandbox else cli]
         if sid:
             cmd.extend(["--resume", sid])
         disallowed_tools = "WebSearch,WebFetch"
@@ -178,7 +180,7 @@ class ClaudeCodeBackend(HarnessBackend):
         # claude lives at <install>/versions/<v> (<install> = ~/.local/share/claude).
         # The shared ~/.claude holds every other session's transcripts and is
         # never exposed.
-        bin_real = os.path.realpath(self.config.claude_code_path)
+        bin_real = os.path.realpath(shutil.which(self.config.claude_code_path) or self.config.claude_code_path)
         if not os.path.exists(bin_real):
             return []
         install = os.path.dirname(os.path.dirname(bin_real))

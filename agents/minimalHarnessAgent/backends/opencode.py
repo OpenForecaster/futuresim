@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 from typing import Dict, Tuple
 
 from futuresim_agents.minimalHarnessAgent.backends.base import HarnessBackend
@@ -197,8 +198,11 @@ class OpencodeBackend(HarnessBackend):
 
     def run(self, session_args, prompt: str) -> None:
         model_id, env = self.model_env()
+        cli = self.config.opencode_path
         cmd = [
-            self.config.opencode_path, "run", *session_args,
+            # A PATH symlink to the binary may not be inside the sandbox.
+            os.path.realpath(shutil.which(cli) or cli) if self.config.sandbox else cli,
+            "run", *session_args,
             "--model", model_id,
             "--agent", "forecast",
             "--dangerously-skip-permissions",
@@ -253,7 +257,7 @@ class OpencodeBackend(HarnessBackend):
 
     def install_binds(self):
         args = []
-        bin_real = os.path.realpath(self.config.opencode_path)
+        bin_real = os.path.realpath(shutil.which(self.config.opencode_path) or self.config.opencode_path)
         if os.path.exists(bin_real):
             bin_dir = os.path.dirname(bin_real)
             install = os.path.dirname(bin_dir)
