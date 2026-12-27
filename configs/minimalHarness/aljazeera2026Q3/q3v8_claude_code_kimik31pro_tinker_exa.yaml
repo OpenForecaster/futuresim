@@ -1,0 +1,60 @@
+# Claude Code -> Thinking Machines Tinker (Kimi-K3.1-Pro, 256K ID) on
+# aljazeera2026Q3v8. Identical to q3v8_claude_code_inkling2small_tinker_exa.yaml
+# apart from sim_name and model; see that file for the Tinker / auto-compact notes.
+# Kimi-K3.1-Pro:peft:262144 has the same 262,144-token limit as Inkling-2-Small,
+# so claude_code_auto_compact_window 200000 (compacts near 167K) applies unchanged.
+
+sim_name: "claude_code_aljazeera2026Q3v8_kimik31pro_tinker_exa"
+
+start_date: "2026-07-01"
+end_date: "2026-09-30"
+resolution_start: "2026-07-01"
+resolution_end: "2026-09-30"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q3v8"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/exa_runs_Q3v8"
+
+search_backend: "exa"
+# The default run-wide cap, as in the Opus 5.5 v8 runs. r00 ran uncapped
+# (null); r01's first launch was killed after its subagents made ~225
+# searches per sim day.
+max_exa_searches: 3000
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "anthropic/claude-haiku-5.5"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+  anthropic_base_url: "https://tinker.thinkingmachines.dev/services/tinker-prod/anthropic/api"
+  handholding_version: "v3"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 100
+
+agents:
+  - model: "moonshotai/Kimi-K3.1-Pro:peft:262144"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.328 (one seed used 2.1.170 before
+    # switching to 2.1.328).
+    claude_code_path: "${CLAUDE_CODE_PATH}"
+    claude_code_auto_compact_window: 200000
+    # Tinker rejects Claude Code's subagent requests (thinking disabled) for
+    # Kimi, so r00's Agent calls all failed with a 400. From r01 on, subagents
+    # keep thinking, as native Opus subagents do.
+    claude_code_subagent_thinking: true

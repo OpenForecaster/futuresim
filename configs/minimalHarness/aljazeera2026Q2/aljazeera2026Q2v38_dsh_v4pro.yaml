@@ -1,0 +1,70 @@
+# DeepSeek Harness (dsh) -> OpenRouter (DeepSeek-V4-Pro-0813) on
+# aljazeera2026Q2v38 (378 questions resolving Apr-Jun 2026).
+#
+# Mirrors aljazeera2026Q2v38_deepseek_v4pro0813_v3_openrouter.yaml apart from
+# the harness: same model, same gateway, same handholding, so this isolates
+# scaffold (dsh vs Claude Code) rather than model.
+#
+# dsh's headless profile answers one task and exits — it exposes no resume
+# flag — so this backend re-spawns per simulation day exactly like codex.
+# Provider route, the forecast MCP server, and web-tool gating are all written
+# into a per-run `--patch` overlay (see DshBackend.write_patch);
+# nothing touches the shared ~/.dsh.
+#
+# NOTE: the figure runs used dsh 0.1.0-rc.6, a developer preview whose README
+# warns of compatibility-breaking changes. Point DSH_PATH at a versioned
+# install so an upgrade cannot silently change a run mid-flight.
+#
+# Usage:
+#   python mpi_scripts/run_sim/submit_sim.py \
+#     --config configs/minimalHarness/aljazeera2026Q2/aljazeera2026Q2v38_dsh_v4pro.yaml \
+#     --runs 2
+
+sim_name: "dsh_aljazeera2026Q2v38_deepseek_v4pro0813_v3_openrouter"
+
+start_date: "2026-04-01"
+end_date: "2026-06-28"
+resolution_start: "2026-04-01"
+resolution_end: "2026-06-28"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q2v38"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/final_runs_Q2v38"
+
+search_db: "${FSIM_SEARCH_DB}"
+embedding_model: "${FSIM_EMBEDDING_MODEL}"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "deepseek/deepseek-v3.2"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  harness_backend: "dsh"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+  handholding_version: "v3"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 35
+
+agents:
+  - model: "deepseek/deepseek-v4-pro-0813"
+    timeout_seconds: 86400
+    dsh_path: "${DSH_PATH}"
+    dsh_base_url: "https://openrouter.ai/api/v1"
+    # dsh bundles no runtime and the Condor execute nodes only have node 12 on
+    # PATH, so name the interpreter explicitly. The figure runs used Node v22.23.2.
+    dsh_node_path: "${DSH_NODE_PATH}"

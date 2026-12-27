@@ -3,13 +3,13 @@
 #
 # Routes Claude Code through DeepSeek's Anthropic-compatible endpoint
 # (https://api.deepseek.com/anthropic). DEEPSEEK_API_KEY auto-loaded via
-# configs/deepseek_api_key.py (see scripts/test_basic_agent.py).
+# configs/deepseek_api_key.py (see scripts/run_forecast_sim.py).
 #
 # Smoke-tested (3 days) on 2026-04-29: tmux session cc_v4pro_3day, GPU 2.
 # DeepSeek shim: 0 errors, MCP tool surface working end-to-end.
 #
 # Usage (tmux, free GPU):
-#   CUDA_VISIBLE_DEVICES=<idx> python scripts/test_basic_agent.py \
+#   CUDA_VISIBLE_DEVICES=<idx> python scripts/run_forecast_sim.py \
 #     --config configs/minimalHarness/aljazeeraQ12026v37_deepseek_v4pro_cc.yaml
 
 sim_name: "claude_code_aljazeeraQ12026v37_deepseek_v4_pro"
@@ -54,4 +54,6 @@ resources:
 agents:
   - model: "deepseek-v4-pro"
     timeout_seconds: 7200
-    claude_code_path: "/home/nchandak/.local/bin/claude"
+    # The figure runs used Claude Code 2.1.126 to 2.1.132 (the CLI auto-updated
+    # across the runs).
+    claude_code_path: "${CLAUDE_CODE_PATH}"

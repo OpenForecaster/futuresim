@@ -1,4 +1,4 @@
-# True 1-day warmup-only oracle run: deepseek-v3.2 on aljazeeraQ12026 with resolution_guard=1.
+# True 1-day warmup-only oracle run: deepseek-v3.2 on aljazeeraQ12026v37 with resolution_guard=1.
 # Each question's effective warmup date = its resolution_date - 1 day (per-question oracle).
 #
 # How the 1-day-only behavior is achieved:
@@ -24,7 +24,7 @@ lookback_days: 0                   # No pre-warmup days; sim_start == sim_end
 search_cutoff_days: 0
 timegap_days: 1
 resolution_guard: 1                # effective warmup date = resolution_date - 1
-split: "aljazeeraQ12026"
+split: "aljazeeraQ12026v37"
 
 # --- Data Paths ---
 dataset: "openforesight"

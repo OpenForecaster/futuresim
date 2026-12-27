@@ -1,0 +1,52 @@
+# Claude Code claude-opus-5-5 (max effort) on aljazeera2026Q3v8, with
+# search_news served by Exa Snapshot search (default 3000-search cap).
+# Handholding v1, subagents allowed, Claude Code 2.1.309, sandbox + network
+# isolation. Exa reads its credential from the gitignored configs/exa_search_api.py.
+
+sim_name: "claude_code_aljazeera2026Q3v8_opus55_exa"
+
+start_date: "2026-07-01"
+end_date: "2026-09-30"
+resolution_start: "2026-07-01"
+resolution_end: "2026-09-30"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q3v8"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/exa_runs_Q3v8"
+
+search_backend: "exa"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "anthropic/claude-haiku-5.5"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  handholding_version: "v1"
+  claude_effort: "max"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+
+# Exa needs no embedding GPU; one GPU preserves the established node class.
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 600
+  # submit_sim's default bound (no B200), no i* nodes and not g137.
+  requirements: 'TARGET.CUDACapability >= 8.0 && TARGET.CUDACapability < 10.0 && TARGET.CUDAGlobalMemoryMb > 70000 && !regexp("^i", TARGET.Machine) && !regexp("^g137[.]", TARGET.Machine)'
+
+agents:
+  - model: "claude-opus-5-5"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.309.
+    claude_code_path: "${CLAUDE_CODE_PATH}"

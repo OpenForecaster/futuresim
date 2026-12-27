@@ -1,0 +1,67 @@
+# Claude Code -> OpenRouter (deepseek-v4-pro-0813) on aljazeera2026Q2v38.
+#
+# Mirrors aljazeera2026Q2v38_glm52.yaml (the Claude Code GLM-5.2 run) — same
+# split, window, retrieval, handholding, sandbox, network isolation, subagent
+# setting, and per-day timeout — so this isolates the model.
+#
+# DeepSeek's own API does not expose the 0813 snapshot as a separate id (it
+# lists only deepseek-v4-pro), so OpenRouter is the only route to it. Claude
+# Code speaks the Anthropic Messages API, which OpenRouter serves at
+# /api/v1/messages — hence anthropic_base_url without the version suffix.
+# Verified against that endpoint: tool_use and thinking blocks both come back
+# well-formed, served first-party by DeepSeek.
+#
+# network_isolation is safe with this gateway: openrouter.ai is already in
+# DEFAULT_EGRESS_ALLOWLIST, so no egress_allowlist override is needed.
+#
+# Usage:
+#   python mpi_scripts/run_sim/submit_sim.py \
+#     --config configs/minimalHarness/aljazeera2026Q2/aljazeera2026Q2v38_claude_code_deepseek_v4pro0813_openrouter.yaml \
+#     --runs 1
+
+sim_name: "claude_code_aljazeera2026Q2v38_deepseek_v4pro0813_v3_openrouter"
+
+start_date: "2026-04-01"
+end_date: "2026-06-28"
+resolution_start: "2026-04-01"
+resolution_end: "2026-06-28"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeera2026Q2v38"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/final_runs_Q2v38"
+
+search_db: "${FSIM_SEARCH_DB}"
+embedding_model: "${FSIM_EMBEDDING_MODEL}"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "deepseek/deepseek-v3.2"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+  anthropic_base_url: "https://openrouter.ai/api"
+  handholding_version: "v3"
+  claude_code_disable_subagents: true
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 35
+
+agents:
+  - model: "deepseek/deepseek-v4-pro-0813"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.170.
+    claude_code_path: "${CLAUDE_CODE_PATH}"

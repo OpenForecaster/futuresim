@@ -99,6 +99,17 @@ environment or `.env` only, not from the file.
 questions load from Hugging Face by default. The default config uses the
 `aljazeera2026Q1` split.
 
+The figure configs in `configs/minimalHarness/` keep the internal split names
+their runs used. Hugging Face publishes the same questions and answers under
+other names, so override `split` when loading from Hugging Face (for example
+`--split futureSim2026Q2`):
+
+| `split` in a config | Hugging Face split |
+| --- | --- |
+| `aljazeeraQ12026v37` | `aljazeera2026Q1` |
+| `aljazeera2026Q2v38` | `futureSim2026Q2` |
+| `aljazeera2026Q3v8` | `futureSim2026Q3` |
+
 Futuresim separates the question market from agent retrieval:
 
 - The environment owns dates, visible questions, visible article files, forecast
@@ -166,7 +177,11 @@ Local CLI setup is explicit in the config:
 
 Futuresim repo runs use configs in `configs/minimalHarness/`; those configs
 set `defaults.scaffold: minimalHarness`, select or inherit the CLI backend, and
-pin the CLI path/auth expectations for that run.
+read the CLI path from an environment variable such as `CLAUDE_CODE_PATH` (all
+listed in `.env.example`). Use absolute paths: under `sandbox: true` the
+`claude_code`, `codex` and `opencode` backends find the binary, and the install
+tree to mount, with `os.path.realpath` rather than a `PATH` lookup. A comment
+next to each path records the CLI version the figure runs used.
 
 Codex example using the public OpenForesight split and local LanceDB search:
 

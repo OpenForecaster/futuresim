@@ -2,7 +2,7 @@
 # (331 questions, Jan-Mar 2026). Mirrors aljazeeraQ12026v37_opencode_v4pro.yaml
 # but swaps the model.
 #
-# Usage: python scripts/test_basic_agent.py --config configs/minimalHarness/aljazeeraQ12026v37_opencode_qwen36plus.yaml
+# Usage: python scripts/run_forecast_sim.py --config configs/minimalHarness/aljazeeraQ12026v37_opencode_qwen36plus.yaml
 
 sim_name: "opencode_aljazeeraQ12026v37_qwen36plus"
 
@@ -32,7 +32,9 @@ defaults:
   provider: "none"
   scaffold: "minimalHarness"
   harness_backend: "opencode"
-  opencode_path: "/home/nchandak/.opencode/bin/opencode"
+  # The figure runs did not log their OpenCode version; most likely 1.4.11,
+  # inferred from the install history.
+  opencode_path: "${OPENCODE_PATH}"
   handholding_version: "v3"
   sandbox: true
   sandbox_proc_mode: "host_ro"  # Condor execute nodes reject bwrap --proc

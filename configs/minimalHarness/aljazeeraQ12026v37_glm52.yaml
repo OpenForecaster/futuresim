@@ -1,0 +1,51 @@
+# Claude Code → z.ai (GLM-5.2, 1M context) on aljazeeraQ12026v37 split (330 questions, Jan-Mar 2026)
+# Resolution dates in v37 range 2026-01-01 -> 2026-03-28, so end/resolution_end = 2026-03-28.
+# Mirrors aljazeeraQ12026v37_glm51.yaml with model bumped to glm-5.2.
+# Note: z.ai lists this model as "glm-5.2[1m]"; the [1m] denotes 1M context window.
+#
+# Usage: python scripts/run_forecast_sim.py --config configs/minimalHarness/aljazeeraQ12026v37_glm52.yaml
+
+sim_name: "claude_code_aljazeeraQ12026v37_glm52"
+
+start_date: "2025-12-31"
+end_date: "2026-03-28"
+resolution_start: "2025-12-31"
+resolution_end: "2026-03-28"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "${FSIM_DATASET_PATH}"
+split: "aljazeeraQ12026v37"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/final_runs_v37"
+
+search_db: "${FSIM_SEARCH_DB}"
+embedding_model: "${FSIM_EMBEDDING_MODEL}"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "deepseek/deepseek-v3.2"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  anthropic_base_url: "https://api.z.ai/api/anthropic"
+  handholding_version: "v3"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 35
+
+agents:
+  - model: "glm-5.2[1m]"
+    timeout_seconds: 86400
+    # The figure runs used Claude Code 2.1.170.
+    claude_code_path: "${CLAUDE_CODE_PATH}"

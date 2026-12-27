@@ -1,5 +1,5 @@
-# opencode + qwen/qwen3.6-plus (via OpenRouter) on aljazeeraQ12026 split
-# (434 questions, v11, Jan-Mar 2026). Mirrors aljazeeraQ12026_deepseek_v32.yaml.
+# opencode + qwen/qwen3.6-plus (via OpenRouter) on aljazeeraQ12026v37 split
+# (330 questions, Jan-Mar 2026). Mirrors aljazeeraQ12026_deepseek_v32.yaml.
 # Reasoning effort: high (default in agent.py via --variant high).
 #
 # Usage: python scripts/run_forecast_sim.py --config configs/minimalHarness/aljazeeraQ12026_qwen36plus.yaml
@@ -16,7 +16,7 @@ timegap_days: 1
 
 dataset: "openforesight"
 dataset_path: "${FSIM_DATASET_PATH}"
-split: "aljazeeraQ12026"
+split: "aljazeeraQ12026v37"
 resolved_only: false
 min_forecasters: 0
 output_base: "${FSIM_OUTPUT_BASE}/final_runs"

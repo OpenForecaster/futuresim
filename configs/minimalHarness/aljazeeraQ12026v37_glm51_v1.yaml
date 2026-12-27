@@ -2,7 +2,7 @@
 # Mirrors aljazeeraQ12026v37_glm51.yaml but pins handholding_version: "v1" so we can
 # A/B against the v3 default for the glm/deepseek/qwen families.
 #
-# Usage: python scripts/test_basic_agent.py --config configs/minimalHarness/aljazeeraQ12026v37_glm51_v1.yaml
+# Usage: python scripts/run_forecast_sim.py --config configs/minimalHarness/aljazeeraQ12026v37_glm51_v1.yaml
 
 sim_name: "claude_code_aljazeeraQ12026v37_glm51_v1"
 
@@ -46,4 +46,6 @@ resources:
 agents:
   - model: "glm-5.1"
     timeout_seconds: 86400
-    claude_code_path: "/home/nchandak/.local/bin/claude"
+    # The figure runs used Claude Code 2.1.126 to 2.1.131 (the CLI auto-updated
+    # across the runs).
+    claude_code_path: "${CLAUDE_CODE_PATH}"
