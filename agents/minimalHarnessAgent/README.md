@@ -70,10 +70,10 @@ defaults:
 | `harness_backend` | Module | CLI |
 |---|---|---|
 | `claude_code` | `backends/claude_code.py` | Claude Code |
-| `codex` | `backends/codex.py` | Codex CLI (`codex exec`), relaunched each day |
+| `codex` | `backends/codex.py` | Codex CLI (`codex exec`), relaunched each day, resuming one thread (`codex_resume`, default on) |
 | `opencode` | `backends/opencode.py` | OpenCode |
 | `prime_agent` | `backends/prime_agent.py` | prime-agent, MCP over loopback HTTP, relaunched each day |
-| `dsh` | `backends/dsh.py` | dsh (optionally one persistent session, `dsh_persistent`) |
+| `dsh` | `backends/dsh.py` | dsh, one persistent session (`dsh_persistent`, default on) |
 | `muse` | `backends/muse.py` | Muse CLI, relaunched each day |
 | `agy` | `backends/agy.py` | Antigravity CLI |
 

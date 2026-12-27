@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 
 class DshBackend(HarnessBackend):
     """`dsh --profile headless` answers exactly one task and has no resume
-    flag. By default it is relaunched each day; dsh_persistent instead keeps
-    the first task open across blocking next_day calls. Workspace instructions
-    come from AGENTS.md in cwd, as for codex."""
+    flag. By default (dsh_persistent, prompt_mode="default") the first task
+    stays open across blocking next_day calls; otherwise it is relaunched each
+    day. Workspace instructions come from AGENTS.md in cwd, as for codex."""
 
     name = "dsh"
     exposed_files = (

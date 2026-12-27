@@ -43,11 +43,12 @@ def _use_codex_mcp_tool_names(prompt: str) -> str:
 class CodexBackend(HarnessBackend):
     """`codex exec` runs once and exits, so the agent relaunches it each day.
 
-    - codex_resume=False (default): every day starts a NEW thread that picks
-      up workspace state from disk only.
-    - codex_resume=True: day 0 starts a fresh thread and later days run
-      `codex exec resume <thread_id>`, so the model keeps yesterday's
+    - codex_resume=True (default): day 0 starts a fresh thread and later days
+      run `codex exec resume <thread_id>`, so the model keeps yesterday's
       reasoning in context (codex auto-compacts when needed).
+    - codex_resume=False: every day starts a NEW thread that picks up
+      workspace state from disk only. no_memory and FULL_PROMPT_MODES always
+      run this way.
 
     Codex auto-loads AGENTS.md from cwd as the system prompt. The MCP server is
     configured via `-c mcp_servers.forecast.command/args`.
@@ -59,11 +60,9 @@ class CodexBackend(HarnessBackend):
 
     def __init__(self, agent):
         super().__init__(agent)
-        if self.config.codex_resume and self.config.prompt_mode in FULL_PROMPT_MODES:
-            raise ValueError(
-                f"prompt_mode={self.config.prompt_mode!r} starts a fresh session per "
-                "day or question and requires codex_resume=False."
-            )
+        # These modes start a fresh session per day or question by design.
+        if self.config.prompt_mode in ("no_memory", *FULL_PROMPT_MODES):
+            self.config.codex_resume = False
         self.thread_id: Optional[str] = None
         # Byte offset of the current fresh launch in the append-only stdout log.
         self.thread_log_offset = 0

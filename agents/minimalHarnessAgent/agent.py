@@ -96,13 +96,11 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
                 f"(got {self.config.harness_backend!r})."
             )
         self.backend = BACKENDS[self.config.harness_backend](self)
-        if self.config.dsh_persistent and self.config.harness_backend != "dsh":
-            raise ValueError("dsh_persistent=True requires harness_backend='dsh'.")
-        if self.config.dsh_persistent and self.config.prompt_mode != "default":
-            raise ValueError(
-                "dsh_persistent=True supports prompt_mode='default' only; "
-                f"got {self.config.prompt_mode!r}."
-            )
+        # dsh_persistent (on by default) applies to dsh in prompt_mode="default"
+        # only; elsewhere turn it off, which is what DshBackend and
+        # _wait_for_next_day read.
+        if self.config.harness_backend != "dsh" or self.config.prompt_mode != "default":
+            self.config.dsh_persistent = False
         if self.config.network_isolation and not self.config.sandbox:
             raise ValueError("network_isolation=True requires sandbox=True.")
         if self.config.sandbox_proc_mode not in {"new", "host_ro"}:

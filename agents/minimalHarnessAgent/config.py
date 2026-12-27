@@ -91,12 +91,14 @@ class MinimalHarnessConfig:
     # Deny agy's multi-agent tools (run_workflow, invoke_subagent, swarm, ...)
     # with a PreToolUse hook; see AgyBackend.start.
     agy_disable_subagents: bool = False
-    # When true and harness_backend == "codex", resume codex's thread on each
-    # subsequent simulation day via `codex exec resume <thread_id>` instead of
-    # spawning a fresh `codex exec`. The model keeps yesterday's reasoning in
-    # context (auto-compacted by codex when needed). Day 0 still spawns
-    # normally; the thread_id is captured from the first session's stdout.
-    codex_resume: bool = False
+    # When true (the default) and harness_backend == "codex", resume codex's
+    # thread on each subsequent simulation day via `codex exec resume
+    # <thread_id>` instead of spawning a fresh `codex exec`, so the run is one
+    # session. The model keeps yesterday's reasoning in context (auto-compacted
+    # by codex when needed). Day 0 still spawns normally; the thread_id is
+    # captured from the first session's stdout. Ignored (always off) in
+    # no_memory and FULL_PROMPT_MODES, which start fresh sessions by design.
+    codex_resume: bool = True
     # Optional: route codex at an OpenAI-compatible gateway (e.g. OpenRouter)
     # instead of the ~/.codex login, so non-OpenAI models can run in this
     # harness. Codex takes the provider as config, not env, so this is emitted
@@ -107,8 +109,8 @@ class MinimalHarnessConfig:
     codex_api_key_env: str = "OPENROUTER_API_KEY"
     # ── dsh (DeepSeek Harness) backend ─────────────────────────────────
     # `dsh --profile headless "<task>"` answers one task and exits. By default
-    # this backend starts one task per simulation day; dsh_persistent can keep
-    # the initial task open across blocking next_day calls. Everything
+    # (dsh_persistent) the initial task stays open across blocking next_day
+    # calls; with dsh_persistent=False one task starts per day. Everything
     # deployment-specific — model route, forecast MCP server, tool gating — is
     # a single YAML patch overlay passed with `--patch`
     # (see DshBackend.write_patch), so nothing is written to the shared profile.
@@ -138,8 +140,9 @@ class MinimalHarnessConfig:
     # Keep one dsh headless process and one model-visible turn alive across
     # simulation days. next_day() blocks until the driver advances the date,
     # then returns the refreshed state/reminders inside that same turn. False
-    # preserves the existing fresh dsh session per day behavior.
-    dsh_persistent: bool = False
+    # starts a fresh dsh session per day. Applies to prompt_mode="default"
+    # only; other modes always start a fresh session per day.
+    dsh_persistent: bool = True
     # dsh ships no runtime of its own. PATH differs between the submit host and
     # the Condor execute nodes (which put a node 12 on it), so name the
     # interpreter explicitly rather than resolving it at spawn time. Empty =>
@@ -208,8 +211,8 @@ class MinimalHarnessConfig:
     #   full daily prompt (mirroring BasicAgent._build_instructions with surgical
     #   swaps for codex) is sent as the user prompt to a fresh `codex exec`. Codex
     #   is told to read prior memory/{prev}/{mem.csv,meta.yaml} and write
-    #   memory/{today}/{mem.csv,meta.yaml} before next_day. Requires
-    #   harness_backend="codex" and codex_resume=False.
+    #   memory/{today}/{mem.csv,meta.yaml} before next_day. codex_resume is
+    #   ignored.
     # - "warmup": AllQAgent-style fresh-context-per-question for the explicit
     #   pre-simulation warmup hook. No AGENTS.md, no codex_resume, one Codex
     #   session per question.
