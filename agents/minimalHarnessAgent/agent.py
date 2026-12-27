@@ -81,12 +81,26 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
         self._mcp_relay_sock: Optional[Path] = None
         self._mcp_bridge_wrapper: Optional[Path] = None
 
+        # prime_agent backend: the MCP server speaks HTTP on a loopback port
+        # instead of stdio. Under network_isolation the sandbox has its own
+        # netns, so mcp_http.sock bridges the two loopbacks at the same port.
+        self._mcp_http_port: Optional[int] = None
+        self._mcp_http_sock: Optional[Path] = None
+        self._mcp_http_bridge_proc: Optional[subprocess.Popen] = None
+
         if self.config.harness_backend not in BACKENDS:
             raise ValueError(
                 f"harness_backend must be one of {sorted(BACKENDS)} "
                 f"(got {self.config.harness_backend!r})."
             )
         self.backend = BACKENDS[self.config.harness_backend](self)
+        if self.config.dsh_persistent and self.config.harness_backend != "dsh":
+            raise ValueError("dsh_persistent=True requires harness_backend='dsh'.")
+        if self.config.dsh_persistent and self.config.prompt_mode != "default":
+            raise ValueError(
+                "dsh_persistent=True supports prompt_mode='default' only; "
+                f"got {self.config.prompt_mode!r}."
+            )
         if self.config.network_isolation and not self.config.sandbox:
             raise ValueError("network_isolation=True requires sandbox=True.")
         if self.config.sandbox_proc_mode not in {"new", "host_ro"}:
@@ -232,13 +246,15 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
         # 3c. If sandboxed, start the host-side MCP relay so search_db and
         # the embedding model stay out of the sandbox. The harness reaches
         # MCP only via the bind-mounted unix socket. Idempotent.
-        if self.config.sandbox:
+        # An HTTP-MCP backend (prime_agent) always needs the relay: it has no
+        # stdio MCP path, so the server runs over HTTP even unsandboxed.
+        if self.config.sandbox or self.backend.mcp_over_http:
             self._start_mcp_relay()
 
-        # Backends whose CLI exits after each day (codex) are relaunched every
-        # day, with a fresh MCP server. claude_code and opencode keep one
-        # long-lived process whose next_day blocks until the continue signal
-        # below. In
+        # Backends whose CLI exits after each day (codex, muse, prime_agent,
+        # non-persistent dsh) are relaunched every day, with a fresh MCP server.
+        # claude_code, opencode, agy and dsh_persistent keep one long-lived
+        # process whose next_day blocks until the continue signal below. In
         # active_memory{,2} and no_memory modes the fresh-session backends also
         # relaunch per day so each day starts with a fresh conversation:
         # active_memory bridges state through structured memory files,
@@ -254,8 +270,9 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
                 # Reap the previous day's harness if still alive (should have
                 # exited after writing next_day, but be defensive). Signal the
                 # whole group, not just the tracked process: the CLI is not
-                # necessarily the process holding day-scoped resources, so
-                # killing it alone leaves those behind — the same reason
+                # necessarily the process holding day-scoped resources (for
+                # prime_agent it is not the session-lease owner), so killing it
+                # alone leaves those behind — the same reason
                 # _wait_for_next_day's drain path uses the group.
                 if self._harness_proc and self._harness_proc.poll() is None:
                     self._terminate_harness_group()
@@ -395,9 +412,9 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
         """v2/v3 day-advance reminders + results recap for the respawn-per-day backends.
 
         Backends that block inside next_day() receive these as that call's
-        return value. codex returns early and is respawned, so nothing ever
-        reads them out of the MCP server — the text has to ride along in the new
-        day's prompt instead.
+        return value. codex, muse, prime_agent, and default (fresh-per-day)
+        dsh return early and are respawned, so nothing ever reads them out of the
+        MCP server — the text has to ride along in the new day's prompt instead.
         Reads back the state.json this driver just wrote so the question list
         matches exactly what the agent will see.
         """
@@ -437,6 +454,28 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
         while not signal_path.exists():
             # Check if harness process died.
             if self._harness_proc and self._harness_proc.poll() is not None:
+                if self.config.dsh_persistent:
+                    terminal_date = self.config.end_date
+                    if isinstance(terminal_date, str):
+                        terminal_date = date.fromisoformat(terminal_date)
+                    if (
+                        self._harness_proc.returncode == 0
+                        and terminal_date is not None
+                        and current_date >= terminal_date
+                    ):
+                        logger.warning(
+                            "Persistent dsh exited cleanly on terminal day %s "
+                            "without a final next_day signal; recording the "
+                            "forecasts it submitted.",
+                            current_date,
+                        )
+                        return self._read_predictions(backup_path)
+                    raise RuntimeError(
+                        "Persistent dsh exited before signaling next_day on "
+                        f"{current_date} (rc={self._harness_proc.returncode}); "
+                        "headless sessions cannot be resumed without changing "
+                        "the experiment's single-session semantics."
+                    )
                 attempts = self._resume_attempts.get(current_date, 0)
                 if attempts < MAX_RESUMES_PER_DAY and self.backend.resume(current_date):
                     self._resume_attempts[current_date] = attempts + 1
@@ -448,6 +487,11 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
                 )
                 return self._read_predictions(backup_path)
             if time.time() - start > timeout:
+                if self.config.dsh_persistent:
+                    raise TimeoutError(
+                        "Persistent dsh timed out before signaling next_day on "
+                        f"{current_date}; refusing to advance with a missing day."
+                    )
                 logger.error(
                     "Timeout waiting for next_day signal on %s; recording the "
                     "forecasts submitted so far", current_date,
@@ -467,12 +511,15 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
                 self._harness_proc.wait(timeout=drain_timeout)
             except subprocess.TimeoutExpired:
                 # The day is already over — the signal holds its predictions —
-                # so a straggler has no work left to do, and whatever still runs
-                # would hold day-scoped resources the next day's launch needs.
+                # so a straggler has no work left to do, and for prime_agent it
+                # is harmful: whatever still runs keeps its session lease and
+                # its sandbox kernel, which the next day's launch then fights over.
                 #
                 # Signal the whole process group, not just the process we
-                # spawned: the CLI may have children that outlive it. The group
-                # exists because the backends are launched with
+                # spawned: prime-agent's CLI is not the session owner, and
+                # killing the CLI alone leaves the owner running (which is how
+                # run 17440720 wedged on 2026-03-31 even after the CLI died).
+                # The group exists because the backends are launched with
                 # start_new_session=True.
                 logger.warning(
                     "%s did not exit within %.1fs after next_day signal on %s; "
@@ -504,7 +551,15 @@ class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
         return [p for p in preds if isinstance(p, dict)]
 
     def _terminate_harness_group(self) -> None:
-        """SIGTERM then SIGKILL the harness's whole process group."""
+        """SIGTERM then SIGKILL the harness's whole process group.
+
+        Deliberately does NOT touch prime-agent's session leases: prime-agent
+        already reclaims a lease whose owner is gone (it checks the recorded pid
+        with kill(pid, 0) and matches /proc/<pid>/stat start-time before
+        honoring it). Deleting the lock ourselves would only ever remove one a
+        *live* owner still holds — which is the unsafe direction, since the
+        lease is what stops two processes writing the same session file.
+        """
         pgid = os.getpgid(self._harness_proc.pid)
         os.killpg(pgid, signal.SIGTERM)
         try:

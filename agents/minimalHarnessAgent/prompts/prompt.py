@@ -82,9 +82,9 @@ def build_handholding_reminders(
     v2 reminds the agent that active questions can still be revised; v3 also
     lists the ones resolving tomorrow. Shared because the two next_day
     protocols deliver them differently: backends that block inside next_day
-    get them as that call's return value (mcp_server), while codex returns
-    early and is respawned, so its driver has to fold the text into the new
-    day's prompt instead.
+    get them as that call's return value (mcp_server), while codex/prime_agent
+    return early and are respawned, so their driver has to fold the text into
+    the new day's prompt instead.
     """
     if handholding_version not in ("v2", "v3"):
         return []

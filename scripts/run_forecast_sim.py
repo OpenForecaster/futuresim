@@ -475,11 +475,12 @@ def create_agents_from_config(config: dict, args, output_dir: str, search_tool=N
             )
 
             # API keys come from configs/*.py (or the env), picked by backend
-            # and base URL. A config may set only anthropic_auth_token itself.
+            # and base URL. A config may set only anthropic_auth_token,
+            # dsh_api_key and prime_agent_api_key itself.
             backend, base_url = cc_config.harness_backend, cc_config.anthropic_base_url
             cc_config.openrouter_api_key = (
                 _load_key('openrouter_api_key', 'OPENROUTER_API_KEY')
-                if backend in ('opencode', 'codex') or 'openrouter.ai' in base_url else ''
+                if backend in ('opencode', 'codex', 'dsh', 'prime_agent') or 'openrouter.ai' in base_url else ''
             )
             cc_config.tinker_api_key = (
                 _load_key('tinker_api_key', 'TINKER_API_KEY')
@@ -500,6 +501,31 @@ def create_agents_from_config(config: dict, args, output_dir: str, search_tool=N
                     cc_config.anthropic_auth_token = cc_config.tinker_api_key
                 else:
                     cc_config.anthropic_auth_token = os.environ.get('ANTHROPIC_AUTH_TOKEN', '')
+            # dsh reaches its model through a hand-declared pi-ai provider, so
+            # the key follows dsh_base_url rather than ANTHROPIC_BASE_URL.
+            # Only an OpenRouter gateway may fall back to openrouter_api_key.
+            if backend == 'dsh' and not cc_config.dsh_api_key:
+                if 'z.ai' in cc_config.dsh_base_url:
+                    cc_config.dsh_api_key_env = cc_config.dsh_api_key_env or 'ZAI_API_KEY'
+                    cc_config.dsh_api_key = _load_key('glm_api_key', 'GLM_API_KEY', 'ZAI_API_KEY')
+                elif 'deepseek.com' in cc_config.dsh_base_url:
+                    cc_config.dsh_api_key = _load_key('deepseek_api_key', 'DEEPSEEK_API_KEY')
+            # prime-agent reaches its model through its own provider registry
+            # (see prime-agent docs/providers.md), keyed on a provider-specific
+            # env var — not ANTHROPIC_BASE_URL like the claude_code backend.
+            if backend == 'prime_agent' and not cc_config.prime_agent_api_key:
+                if cc_config.prime_agent_provider == 'zai':
+                    cc_config.prime_agent_api_key_env = cc_config.prime_agent_api_key_env or 'ZAI_API_KEY'
+                    cc_config.prime_agent_api_key = _load_key('glm_api_key', 'GLM_API_KEY', 'ZAI_API_KEY')
+                elif cc_config.prime_agent_provider == 'openrouter':
+                    # The key lives in configs/openrouter_api_key.py, not the
+                    # environment, so the env-only branch below silently yields
+                    # '' and prime-agent aborts with "No API key found for
+                    # openrouter" during kernel prewarm.
+                    cc_config.prime_agent_api_key_env = cc_config.prime_agent_api_key_env or 'OPENROUTER_API_KEY'
+                    cc_config.prime_agent_api_key = cc_config.openrouter_api_key
+                elif cc_config.prime_agent_api_key_env:
+                    cc_config.prime_agent_api_key = os.environ.get(cc_config.prime_agent_api_key_env, '')
 
             agent = MinimalHarnessAgent(
                 agent_id=agent_id,

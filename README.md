@@ -124,9 +124,9 @@ hf download shash42/forecast-news \
 ## Launch Commands
 
 For local CLI-agent Futuresim runs, use `scaffold: minimalHarness` in a YAML
-config and set `defaults.harness_backend` to `codex`, `claude_code`, or
-`opencode`. The config carries backend-specific paths, resume behavior, sandbox
-settings, and search settings.
+config and set `defaults.harness_backend` to `codex`, `claude_code`,
+`opencode`, `prime_agent`, `dsh`, `muse`, or `agy`. The config carries
+backend-specific paths, resume behavior, sandbox settings, and search settings.
 
 Local CLI setup is explicit in the config:
 
@@ -135,6 +135,10 @@ Local CLI setup is explicit in the config:
 | `codex` | Install Codex, run `codex login`, and set `CODEX_PATH` or put `codex` on `PATH`. | `defaults.harness_backend: codex`, `defaults.codex_path`, `defaults.codex_resume`, `defaults.reasoning_effort` |
 | `claude_code` | Install Claude Code, authenticate it, and set the CLI path. | `defaults.harness_backend: claude_code`, `agents[].claude_code_path` or `defaults.claude_code_path`, `defaults.claude_code_resume` |
 | `opencode` | Install OpenCode and provide `OPENROUTER_API_KEY` for provider-qualified models. | `defaults.harness_backend: opencode`, `defaults.opencode_path` |
+| `prime_agent` | Install prime-agent (it bundles its own Node) and `uv`, which builds its kernel venv. Only `prompt_mode: default` is supported. The key follows `prime_agent_provider`: `zai` uses `GLM_API_KEY`, `openrouter` uses `OPENROUTER_API_KEY`, anything else reads the env var named by `prime_agent_api_key_env`. | `defaults.harness_backend: prime_agent`, `prime_agent_path` (`<install>/bin/prime-agent`), `prime_agent_provider`, `prime_agent_thinking` |
+| `dsh` | Install dsh and a Node runtime for it (dsh bundles none). The key follows `dsh_base_url`: OpenRouter uses `OPENROUTER_API_KEY`, z.ai `GLM_API_KEY`, api.deepseek.com `DEEPSEEK_API_KEY`. | `defaults.harness_backend: dsh`, `dsh_path`, `dsh_node_path`, `dsh_base_url`, `dsh_api_key_env`, `dsh_thinking_format`, `dsh_persistent` |
+| `muse` | Install the Muse CLI and run `muse login`. Each agent gets its own HOME with a copy of the binary and the login's credentials. | `defaults.harness_backend: muse`, `muse_path` (the versioned `muse-bin-<version>` binary, not the `muse` launcher script), `reasoning_effort` |
+| `agy` | Install the Antigravity CLI and log in with Google. Each agent gets its own HOME with a copy of the binary and `~/.gemini/antigravity-cli/antigravity-oauth-token`; auto-update is turned off. `model` is an agy slug whose suffix sets the effort (e.g. `gemini-4-neon-xhigh`). | `defaults.harness_backend: agy`, `agy_path` (a pinned `agy-<version>` binary), `agy_disable_subagents` |
 
 Futuresim repo runs use configs in `configs/minimalHarness/`; those configs
 set `defaults.scaffold: minimalHarness`, select or inherit the CLI backend, and

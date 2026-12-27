@@ -4,6 +4,8 @@ import hashlib
 import logging
 import os
 import shlex
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,16 @@ from futuresim_agents.minimalHarnessAgent.sandbox_common import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _find_uv() -> str:
+    """Absolute path to uv, or "" if absent.
+
+    prime-agent shells out to uv to build its kernel venv. HTCondor jobs start
+    with a bare PATH that omits ~/.local/bin, so `which` alone is not enough.
+    """
+    uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    return os.path.realpath(uv) if os.path.exists(uv) else ""
 
 
 class SandboxMixin:
@@ -244,7 +256,7 @@ class SandboxMixin:
         # internal dir); the agent_id is here only to stay readable on the
         # execute node, so trim it to the budget the longest socket filename
         # leaves. deepseek-v4-flash-0731 is what first blew past the limit.
-        budget = 107 - len(scratch) - len("/mcp__") - len(run_tag) - len("/mcp.sock")
+        budget = 107 - len(scratch) - len("/mcp__") - len(run_tag) - len("/mcp_http.sock")
         d = Path(scratch) / f"mcp_{self.agent_id[:max(budget, 0)]}_{run_tag}"
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
@@ -256,6 +268,10 @@ class SandboxMixin:
             self._mcp_relay_sock.unlink()
 
         python_cmd, mcp_args = self._mcp_server_cmd()
+
+        if self.backend.mcp_over_http:
+            self._start_mcp_http_relay(d, python_cmd, mcp_args)
+            return
 
         wrapper = d / "launch_mcp.sh"
         wrapper.write_text(
@@ -304,7 +320,90 @@ class SandboxMixin:
             f"MCP relay socket {self._mcp_relay_sock} did not appear within 5s; see {log_path}"
         )
 
+    def _start_mcp_http_relay(
+        self, relay_dir: Path, python_cmd: str, mcp_args: List[str]
+    ) -> None:
+        """Serve MCP over loopback HTTP for the prime_agent backend.
+
+        prime-agent reaches MCP from inside its IPython kernel and its host
+        drops non-HTTP server entries, so streamable-http replaces the
+        per-connection socat stdio bridge. The server still runs host-side, so
+        search_db and the embedding model stay out of the sandbox as before.
+
+        With network_isolation the sandbox has its own netns and cannot see the
+        host's 127.0.0.1, so a unix socket in the bind-mounted relay dir bridges
+        the two loopbacks. Both sides listen on the same port number, which
+        keeps the URL in settings.json correct in every configuration.
+        """
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            self._mcp_http_port = s.getsockname()[1]
+
+        log_path = self._internal_dir / "mcp_relay.log"
+        log_f = open(log_path, "a")
+        cmd = [
+            python_cmd, *mcp_args,
+            "--transport", "streamable-http",
+            "--http-port", str(self._mcp_http_port),
+        ]
+        logger.info("Starting MCP HTTP server: %s", " ".join(cmd))
+        self._mcp_relay_proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=log_f,
+        )
+
+        deadline = time.time() + 30.0
+        while time.time() < deadline:
+            if self._mcp_relay_proc.poll() is not None:
+                raise RuntimeError(
+                    f"MCP HTTP server died before listening "
+                    f"(rc={self._mcp_relay_proc.returncode}); see {log_path}"
+                )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.5)
+                if probe.connect_ex(("127.0.0.1", self._mcp_http_port)) == 0:
+                    break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError(
+                f"MCP HTTP server did not listen on 127.0.0.1:{self._mcp_http_port} "
+                f"within 30s; see {log_path}"
+            )
+
+        if not self.config.network_isolation:
+            return
+
+        self._mcp_http_sock = relay_dir / "mcp_http.sock"
+        if self._mcp_http_sock.exists() or self._mcp_http_sock.is_symlink():
+            self._mcp_http_sock.unlink()
+        bridge_cmd = [
+            resolve_socat_cmd(prefer_path=True),
+            f"UNIX-LISTEN:{self._mcp_http_sock},fork",
+            f"TCP-CONNECT:127.0.0.1:{self._mcp_http_port}",
+        ]
+        logger.info("Starting MCP HTTP unix bridge: %s", " ".join(bridge_cmd))
+        self._mcp_http_bridge_proc = subprocess.Popen(
+            bridge_cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=log_f,
+        )
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self._mcp_http_sock.exists():
+                return
+            if self._mcp_http_bridge_proc.poll() is not None:
+                raise RuntimeError(
+                    f"MCP HTTP unix bridge died before listening "
+                    f"(rc={self._mcp_http_bridge_proc.returncode}); see {log_path}"
+                )
+            time.sleep(0.05)
+        raise RuntimeError(
+            f"MCP HTTP unix bridge socket {self._mcp_http_sock} did not appear "
+            f"within 5s; see {log_path}"
+        )
+
     def _stop_mcp_relay(self) -> None:
+        terminate_process(self._mcp_http_bridge_proc)
+        self._mcp_http_bridge_proc = None
+        if self._mcp_http_sock and self._mcp_http_sock.exists():
+            self._mcp_http_sock.unlink(missing_ok=True)
         terminate_process(self._mcp_relay_proc)
         self._mcp_relay_proc = None
         if self._mcp_relay_sock and self._mcp_relay_sock.exists():
@@ -322,6 +421,10 @@ class SandboxMixin:
         raw_bridges = []
         if self._egress_embed_sock and self._egress_embed_port:
             raw_bridges.append((self._sandbox_path(self._egress_embed_sock), self._egress_embed_port))
+        # prime_agent reaches MCP over HTTP rather than stdio, so its loopback
+        # port needs the same treatment (NO_PROXY keeps it off the egress proxy).
+        if self._mcp_http_sock and self._mcp_http_port:
+            raw_bridges.append((self._sandbox_path(self._mcp_http_sock), self._mcp_http_port))
         return egress_bridge_command(
             cmd,
             proxy_sock=self._sandbox_path(self._egress_proxy_sock),
@@ -345,9 +448,13 @@ class SandboxMixin:
         under /run. Paths handed to the harness go through _sandbox_path.
         _build_bwrap_cmd binds the /run dirs whole but only a few entries
         of the agent dir.
+        Backends with agent_dir_at_host_path (prime_agent) keep the realpath:
+        its kernel venv is prewarmed on the host with an editable install of
+        the forecast skill under this dir.
         """
         internal = os.path.realpath(str(self._internal_dir))
-        mounts = [(internal, "/agent"), *self.backend.sandbox_mounts()]
+        agent_dir = internal if self.backend.agent_dir_at_host_path else "/agent"
+        mounts = [(internal, agent_dir), *self.backend.sandbox_mounts()]
         for host, inner in ((self._egress_dir, "/run/egress"), (self._mcp_relay_dir, "/run/mcp")):
             if host and os.path.exists(host):
                 mounts.append((os.path.realpath(str(host)), inner))
@@ -377,6 +484,8 @@ class SandboxMixin:
               codex:       per-agent CODEX_HOME on local scratch (/run/codex)
               claude_code: /agent/{claude_config (rw), mcp_config.json,
                            system_prompt.md (ro)}
+              dsh:         /agent/{dsh_home (rw), dsh_patch.json (ro)}
+              prime_agent: the whole _internal_dir (rw, at its realpath)
               opencode:    ~/.cache|.local|.config/opencode plus an
                            XDG_DATA_HOME scratch for its SQLite session DB
                            (/run/opencode)
@@ -464,14 +573,17 @@ class SandboxMixin:
         # neutral in-sandbox paths. Of the agent dir itself only what the
         # harness reads is exposed: state.json (its resolution events name
         # the dataset split), signals/ and the driver logs stay host-side.
+        # prime_agent keeps the whole dir (kernel venv, HOME live there).
         internal = os.path.realpath(str(self._internal_dir))
+        whole_dir = self.backend.agent_dir_at_host_path
         for host, inner in self._sandbox_mounts():
-            if host != internal:
+            if host != internal or whole_dir:
                 args.extend(["--bind", host, inner])
-        exposed = [("--bind-try", "workspace"), *self.backend.exposed_files]
-        for flag, name in exposed:
-            host = os.path.join(internal, name)
-            args.extend([flag, host, self._sandbox_path(host)])
+        if not whole_dir:
+            exposed = [("--bind-try", "workspace"), *self.backend.exposed_files]
+            for flag, name in exposed:
+                host = os.path.join(internal, name)
+                args.extend([flag, host, self._sandbox_path(host)])
 
         # Overlay workspace/articles as read-only. Articles are hardlinked from
         # articles_base — since hardlinks share permissions with the source,
