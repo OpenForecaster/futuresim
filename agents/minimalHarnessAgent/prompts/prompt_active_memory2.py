@@ -222,6 +222,7 @@ def build_daily_prompt(
     timegap_days: int,
     new_articles_count: Optional[int] = None,
     imminent_qids: Optional[list] = None,
+    stage_articles: bool = True,
 ) -> str:
     """Build the per-day user prompt for the active_memory2 mode."""
     source_rules = _get_source_rules(source_name)
@@ -247,10 +248,7 @@ def build_daily_prompt(
     data_notes = _get_data_notes()
 
     search_results_desc = _search_results_description()
-    search_advice = (
-        "You have access to a news article database which is updated **daily** "
-        "through a search tool, that you can use to find evidence for your forecasts."
-    )
+    search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         cutoff_date = current_date - timedelta(days=search_cutoff_days)
@@ -291,6 +289,11 @@ def build_daily_prompt(
         data_notes,
     ])
 
+    native_tools = (
+        "You also have access to native tools Bash/Read/Grep etc. — use them to read market.csv and browse articles/. The MCP server persists today's `mem.csv` + `meta.yaml` automatically on `mcp__forecast__next_day`; do not write under `memory/` yourself."
+        if stage_articles
+        else "You also have access to native tools Bash/Read/Grep etc. — use them to read market.csv. News research is available only through `mcp__forecast__search_news`; no local article files are staged. The MCP server persists today's `mem.csv` + `meta.yaml` automatically on `mcp__forecast__next_day`; do not write under `memory/` yourself."
+    )
     tools_section = (
         "## TOOLS AVAILABLE FOR YOUR USE\n"
         f"{search_tool_line}"
@@ -298,13 +301,18 @@ def build_daily_prompt(
         "- `mcp__forecast__mem_add` / `mcp__forecast__mem_update` / `mcp__forecast__mem_delete`: manage question-specific notes in `mem_df`.\n"
         "- `mcp__forecast__submit_forecasts(question_id, outcomes)`: submit exactly one forecast for exactly one question ID (`qid`).\n"
         "- `mcp__forecast__next_day()`: first call enters memory-update mode; call it a second time after your memory updates to actually proceed to the next day.\n"
-        "You also have access to native tools Bash/Read/Grep etc. — use them to read market.csv and browse articles/. The MCP server persists today's `mem.csv` + `meta.yaml` automatically on `mcp__forecast__next_day`; do not write under `memory/` yourself."
+        f"{native_tools}"
     )
 
+    article_workspace = (
+        "- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.\n"
+        if stage_articles
+        else ""
+    )
     workspace_section = (
         "## Workspace:\n"
         "- market.csv — Read-only snapshot of all questions (refreshed each day).\n"
-        "- articles/ — Browsable news articles organized by date as articles/YYYY/MM/DD/articles.jsonl (one JSON article per line). New date directories appear after calling `mcp__forecast__next_day`.\n"
+        f"{article_workspace}"
         "- memory/ — Read-only persisted notes (`memory/YYYY-MM-DD/{mem.csv, meta.yaml}`), written by the MCP server on each `mcp__forecast__next_day`. Read prior days' files for context; edit memory only through the `mcp__forecast__mem_*` / `mcp__forecast__memory_*` tools."
     )
 

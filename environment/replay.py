@@ -118,7 +118,7 @@ def rescore(env) -> None:
 
             for q in resolving:
                 qid = str(q.qid)
-                env._resolve_question(q)
+                env._resolve_question(q, log=False)  # already in actions.jsonl
                 env.resolved_questions.append(q)
                 env.q_pool._resolved.add(qid)
 
@@ -135,6 +135,9 @@ def rescore(env) -> None:
         env._save_daily_metrics()
         iter_date += timedelta(days=env.timegap_days)
 
+    # Continue after the last replayed day (as restore_state does), so the
+    # run() that follows a --resume --rescore doesn't re-run that day.
+    env.current_date = iter_date
     env.logger.metrics_file.flush()
     print(f"  Rescoring complete. Processed {len(env.resolved_questions)} resolutions.")
 
@@ -147,7 +150,7 @@ def restore_state(env, resume_dir: str) -> None:
     - agent_scores (resolved)
     - resolved_questions list
     - q_pool (mark questions as processed)
-    - current_date (set to last_seen_date + timegap_days)
+    - current_date (last day seen in actions.jsonl or daily_metrics.csv + timegap_days)
     """
     actions_path = os.path.join(resume_dir, "actions.jsonl")
     print(f"Restoring state from {actions_path}...")
@@ -285,6 +288,19 @@ def restore_state(env, resume_dir: str) -> None:
                             "agents": per_agent_event,
                         }
                     )
+
+    # A finished day with no predictions or resolutions leaves nothing in
+    # actions.jsonl, but step() always ends by writing its daily_metrics.csv
+    # rows, so also skip past the last day logged there. Otherwise such a day
+    # is re-run on resume and its metrics rows are logged twice.
+    metrics_path = os.path.join(resume_dir, "daily_metrics.csv")
+    if os.path.exists(metrics_path):
+        with open(metrics_path) as f:
+            for line in f:
+                try:
+                    last_date = max(last_date, date.fromisoformat(line.split(",", 1)[0]))
+                except ValueError:  # the header, or a partly written last line
+                    pass
 
     if records_processed > 0:
         env.current_date = last_date + timedelta(days=env.timegap_days)

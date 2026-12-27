@@ -1,66 +1,103 @@
-"""Filesystem sandbox and network egress helpers for MinimalHarnessAgent."""
-
-from __future__ import annotations
+"""bwrap sandbox, egress proxy and MCP relay plumbing for MinimalHarnessAgent."""
 
 import hashlib
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, Tuple
 
 from futuresim_agents.minimalHarnessAgent.config import DEFAULT_EGRESS_ALLOWLIST
 from futuresim_agents.minimalHarnessAgent.sandbox_common import (
-    LOOPBACK_HOST,
     egress_bridge_command,
     proxy_env,
-    real_path,
     resolve_socat_cmd,
     terminate_process,
+    write_mcp_connector,
 )
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_sandbox_socat_cmd() -> str:
-    return resolve_socat_cmd()
+class SandboxMixin:
+    def _detect_embedding_server(self) -> str:
+        """Locate the vLLM embedding server started by the driver.
 
+        Prefers $FSIM_EMBEDDING_URL (set by scripts/run_forecast_sim.py after the
+        driver-owned vLLMInference is warm) so parallel sims with multiple
+        vLLMs on the same host don't grab a sibling sim's server. Falls back
+        to scanning 127.0.0.1:8001-8009 for a /v1/models 200 if the env var
+        is unset (legacy callers / external launchers).
+        Uses 127.0.0.1 to bypass any HTTP proxy that intercepts 'localhost'.
+        Returns the server URL or empty string."""
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-class SandboxHelpers:
-    """bwrap sandbox and optional allowlisted network egress support."""
+        env_url = os.environ.get("FSIM_EMBEDDING_URL", "").strip()
+        if env_url:
+            try:
+                req = urllib.request.Request(f"{env_url}/v1/models", method="GET")
+                with opener.open(req, timeout=2) as resp:
+                    if resp.status == 200:
+                        logger.info("Using embedding server from FSIM_EMBEDDING_URL: %s", env_url)
+                        return env_url
+            except Exception as e:
+                logger.warning(
+                    "FSIM_EMBEDDING_URL=%s set but unreachable (%s); falling back to port scan",
+                    env_url, e)
+
+        for port in range(8001, 8010):
+            url = f"http://127.0.0.1:{port}"
+            try:
+                req = urllib.request.Request(f"{url}/v1/models", method="GET")
+                with opener.open(req, timeout=2) as resp:
+                    if resp.status == 200:
+                        logger.info("Found running embedding server at %s (scan)", url)
+                        return url
+            except Exception:
+                continue
+        return ""
+
+    # ── egress proxy (network_isolation) ───────────────────────────────
 
     def _start_egress_proxy(self) -> None:
-        """Start the idempotent host allowlist proxy on a per-agent unix socket.
+        """Start the host-side allowlist proxy daemon on a per-agent unix socket.
 
-        The socket dir uses local scratch (_CONDOR_SCRATCH_DIR or /tmp), because
-        unix sockets are unreliable on shared FS (Lustre/NFS); bwrap binds that
-        same realpath inside the sandbox.
+        Idempotent — second call is a no-op if the daemon is already running.
+        Sockets live on local scratch (Condor scratch / /tmp) since unix-domain
+        sockets aren't reliable on shared FS (Lustre/NFS), and are bind-mounted
+        into the sandbox at /run/egress (see _sandbox_mounts).
         """
         if self._egress_proc is not None and self._egress_proc.poll() is None:
             return
         scratch = os.path.realpath(os.environ.get("_CONDOR_SCRATCH_DIR") or tempfile.gettempdir())
-        # Hash the run output dir so parallel sims with the same agent_id but
-        # different sim_name/timestamp get distinct unix-socket paths.
+        # Name the dir after a hash of this agent's internal dir alone: that path
+        # already contains both the run (sim_name/timestamp) and the agent_id, so
+        # parallel sims can't collide. Spelling out agent_id here too would only
+        # be cosmetic, and long model names ("deepseek_deepseek-v4-pro-0813")
+        # pushed the socket past the ~108-byte AF_UNIX limit.
         run_tag = hashlib.sha1(
             str(Path(self._internal_dir).resolve()).encode()
-        ).hexdigest()[:8]
-        d = Path(scratch) / f"egress_{self.agent_id}_{run_tag}"
+        ).hexdigest()[:12]
+        d = Path(scratch) / f"egress_{run_tag}"
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
         self._egress_dir = d
         self._egress_proxy_sock = d / "proxy.sock"
 
-        # Detect the host loopback embedding server and raw-forward it through
-        # the same port inside the sandbox.
+        # Detect a running embedding server so we can raw-forward it. Detection
+        # runs on the host (where loopback works); the resulting URL is
+        # rewritten so the in-sandbox bridge port matches.
         host_embed_url = self._detect_embedding_server()
         raw_forwards: List[str] = []
         if host_embed_url:
             self._egress_embed_port = int(host_embed_url.rsplit(":", 1)[1])
             self._egress_embed_sock = d / "embed.sock"
-            raw_forwards.append(f"{self._egress_embed_sock}={LOOPBACK_HOST}:{self._egress_embed_port}")
+            raw_forwards.append(f"{self._egress_embed_sock}=127.0.0.1:{self._egress_embed_port}")
 
         allow = list(self.config.egress_allowlist) or list(DEFAULT_EGRESS_ALLOWLIST)
 
@@ -76,7 +113,7 @@ class SandboxHelpers:
         for rf in raw_forwards:
             cmd.extend(["--raw-forward", rf])
 
-        # The proxy writes "ready\n" after both servers are listening.
+        # ready_fd: the proxy writes "ready\n" once both servers are listening.
         r_fd, w_fd = os.pipe()
         cmd.extend(["--ready-fd", str(w_fd)])
 
@@ -91,7 +128,7 @@ class SandboxHelpers:
             pass_fds=(w_fd,),
         )
         os.close(w_fd)
-        # Block until ready, process death, or a 5s timeout.
+        # Block until the proxy reports ready (or dies / 5s timeout).
         ready = b""
         try:
             os.set_blocking(r_fd, False)
@@ -120,58 +157,270 @@ class SandboxHelpers:
         terminate_process(self._egress_proc)
         self._egress_proc = None
 
-    def _wrap_for_egress_bridge(self, cmd: List[str]) -> List[str]:
-        """Start socat TCP-loopback -> host-unix bridges, then exec the harness.
+    # ── MCP relay (sandbox=True) ───────────────────────────────────────
 
-        Only used with network_isolation=True.
+    def _mcp_tool_filter_args(self) -> List[str]:
+        if self.config.prompt_mode == "static_search":
+            return ["--enabled-tools", "submit_forecasts"]
+        if self.config.prompt_mode == "warmup":
+            return ["--enabled-tools", "search_news,submit_forecasts"]
+        return []
+
+    def _mcp_server_cmd(self) -> Tuple[str, List[str]]:
+        """(python, args) that run this agent's mcp_server.py on the host."""
+        repo_root = str(Path(__file__).resolve().parents[2])
+        venv_python = os.path.join(repo_root, ".venv", "bin", "python")
+        python_cmd = venv_python if os.path.exists(venv_python) else sys.executable
+        embed_server_url = self._detect_embedding_server()
+        mcp_args = [
+            str(Path(__file__).resolve().parent / "mcp_server.py"),
+            "--workspace", str(self.workspace),
+            "--internal-dir", str(self._internal_dir),
+            "--repo-root", repo_root,
+            "--search-db", self.config.search_db or "",
+            "--search-backend", self.config.search_backend or "",
+            "--embedding-model", self.config.embedding_model or "",
+            "--openreward-search-url", self.config.openreward_search_url or "",
+            "--openreward-fetch-url", self.config.openreward_fetch_url or "",
+            "--handholding-version", self.config.handholding_version,
+            "--agent-id", self.agent_id,
+        ]
+        mcp_args.extend(self._mcp_tool_filter_args())
+        if embed_server_url:
+            mcp_args.extend(["--embedding-server-url", embed_server_url])
+        if self.config.prompt_mode == "active_memory2":
+            mcp_args.append("--enable-memory-tools")
+        return python_cmd, mcp_args
+
+    def _build_mcp_invocation(self) -> Tuple[str, List[str]]:
+        """Return (command, args) for the harness' MCP config.
+
+        sandbox=False: the harness spawns mcp_server.py as a child process
+        directly. The MCP server runs alongside the harness with full repo
+        access — this is the pre-refactor behavior.
+
+        sandbox=True: the MCP server runs on the host (started via
+        _start_mcp_relay) and the harness reaches it through a per-agent
+        unix socket. The harness invokes `socat - UNIX-CONNECT:<sock>` as
+        its MCP child; socat bridges Claude Code's stdio to the host's
+        socat, which forks a fresh mcp_server.py per connection. Keeping
+        the MCP server (and therefore search_db, lancedb, and the
+        embedding model) on the host prevents the sandboxed harness from
+        bypassing date-capping by querying the index directly.
         """
-        raw_bridges: list[tuple[Path, int]] = []
+        if self.config.sandbox:
+            if self._mcp_relay_sock is None:
+                raise RuntimeError(
+                    "MCP relay socket not initialized; "
+                    "_start_mcp_relay must run before _build_mcp_invocation"
+                )
+            if self._mcp_bridge_wrapper is not None:
+                return (self._sandbox_path(self._mcp_bridge_wrapper), [])
+            return (resolve_socat_cmd(),
+                    ["-", f"UNIX-CONNECT:{self._sandbox_path(self._mcp_relay_sock)}"])
+
+        return self._mcp_server_cmd()
+
+    def _start_mcp_relay(self) -> None:
+        """Spawn host-side MCP server bridged via a unix socket. Idempotent.
+
+        Only used when sandbox=True. The host listener is `socat
+        UNIX-LISTEN:<sock>,fork EXEC:<wrapper.sh>`; each new connection
+        from inside the sandbox forks a fresh mcp_server.py wired through
+        the wrapper script's stdio. The wrapper exists so paths with
+        spaces don't trip socat's whitespace-split EXEC parser.
+        """
+        if self._mcp_relay_proc is not None and self._mcp_relay_proc.poll() is None:
+            return
+
+        scratch = os.path.realpath(os.environ.get("_CONDOR_SCRATCH_DIR") or tempfile.gettempdir())
+        run_tag = hashlib.sha1(
+            str(Path(self._internal_dir).resolve()).encode()
+        ).hexdigest()[:8]
+        # AF_UNIX caps the whole socket path at 108 bytes, and socat silently
+        # truncates past that — it binds the short path while we wait for the
+        # full one, so the run dies with "socket did not appear within 5s".
+        # run_tag alone makes this directory unique (it hashes the per-agent
+        # internal dir); the agent_id is here only to stay readable on the
+        # execute node, so trim it to the budget the longest socket filename
+        # leaves. deepseek-v4-flash-0731 is what first blew past the limit.
+        budget = 107 - len(scratch) - len("/mcp__") - len(run_tag) - len("/mcp.sock")
+        d = Path(scratch) / f"mcp_{self.agent_id[:max(budget, 0)]}_{run_tag}"
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        self._mcp_relay_dir = d
+        self._mcp_relay_sock = d / "mcp.sock"
+
+        # Stale socket from a prior run will block bind; remove it.
+        if self._mcp_relay_sock.exists() or self._mcp_relay_sock.is_symlink():
+            self._mcp_relay_sock.unlink()
+
+        python_cmd, mcp_args = self._mcp_server_cmd()
+
+        wrapper = d / "launch_mcp.sh"
+        wrapper.write_text(
+            "#!/bin/sh\nexec " + shlex.join([python_cmd, *mcp_args]) + "\n"
+        )
+        wrapper.chmod(0o755)
+
+        # Runs inside the sandbox, so it names the socket by its sandbox path.
+        bridge_wrapper = d / "connect_mcp.sh"
+        write_mcp_connector(bridge_wrapper, self._sandbox_path(self._mcp_relay_sock))
+        self._mcp_bridge_wrapper = bridge_wrapper
+
+        # NOTE: do NOT add `stderr` to the EXEC option — that dup2's the
+        # subprocess's stderr onto stdout, which corrupts the JSON-RPC
+        # stream the harness reads back over the unix socket. Leaving it
+        # off keeps mcp_server.py stderr on socat's parent stderr (which
+        # we redirect into mcp_relay.log below).
+        cmd = [
+            resolve_socat_cmd(prefer_path=True),
+            f"UNIX-LISTEN:{self._mcp_relay_sock},fork",
+            f"EXEC:{wrapper}",
+        ]
+        log_path = self._internal_dir / "mcp_relay.log"
+        log_f = open(log_path, "a")
+        logger.info("Starting MCP relay: %s", " ".join(cmd))
+        self._mcp_relay_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+        )
+
+        # Wait for socat to bind. socat creates the socket synchronously
+        # before accepting; 5s is generous.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self._mcp_relay_sock.exists():
+                return
+            if self._mcp_relay_proc.poll() is not None:
+                raise RuntimeError(
+                    f"MCP relay died before listening (rc={self._mcp_relay_proc.returncode}); "
+                    f"see {log_path}"
+                )
+            time.sleep(0.05)
+        raise RuntimeError(
+            f"MCP relay socket {self._mcp_relay_sock} did not appear within 5s; see {log_path}"
+        )
+
+    def _stop_mcp_relay(self) -> None:
+        terminate_process(self._mcp_relay_proc)
+        self._mcp_relay_proc = None
+        if self._mcp_relay_sock and self._mcp_relay_sock.exists():
+            try:
+                self._mcp_relay_sock.unlink()
+            except OSError:
+                pass
+        self._mcp_bridge_wrapper = None
+
+    def _wrap_for_egress_bridge(self, cmd: List[str]) -> List[str]:
+        """Prefix `cmd` with a /bin/sh wrapper that starts socat sidecars
+        (TCP-listen on sandbox loopback → unix-connect to bind-mounted host
+        socket) and then exec's the harness. Only applied when
+        network_isolation=True."""
+        raw_bridges = []
         if self._egress_embed_sock and self._egress_embed_port:
-            raw_bridges.append((self._egress_embed_sock, int(self._egress_embed_port)))
+            raw_bridges.append((self._sandbox_path(self._egress_embed_sock), self._egress_embed_port))
         return egress_bridge_command(
             cmd,
-            proxy_sock=str(self._egress_proxy_sock),
-            proxy_port=int(self._egress_proxy_port),
+            proxy_sock=self._sandbox_path(self._egress_proxy_sock),
+            proxy_port=self._egress_proxy_port,
             raw_bridges=raw_bridges,
-            socat_cmd=_resolve_sandbox_socat_cmd(),
+            socat_cmd=resolve_socat_cmd(),
         )
 
     def _egress_env_overrides(self) -> Dict[str, str]:
-        """Proxy env vars that route SDK clients through the host proxy bridge."""
-        # Keep loopback local: the embedding client already bypasses HTTPS_PROXY,
-        # and the embedding server reaches the host via the same-port raw bridge.
-        return proxy_env(int(self._egress_proxy_port))
+        """Env vars to set in the harness subprocess so SDK clients route
+        through the in-sandbox bridge to the host proxy. NO_PROXY keeps
+        loopback calls (embedding server via its raw-forward bridge) local."""
+        return proxy_env(self._egress_proxy_port)
+
+    def _sandbox_mounts(self) -> List[Tuple[str, str]]:
+        """(host realpath, in-sandbox path) for each per-agent dir.
+
+        The run dir spells out the sim name, model, split and launch
+        timestamp, so it appears inside the sandbox as a neutral /agent
+        (workspace at /agent/workspace) and the scratch socket/state dirs
+        under /run. Paths handed to the harness go through _sandbox_path.
+        _build_bwrap_cmd binds the /run dirs whole but only a few entries
+        of the agent dir.
+        """
+        internal = os.path.realpath(str(self._internal_dir))
+        mounts = [(internal, "/agent"), *self.backend.sandbox_mounts()]
+        for host, inner in ((self._egress_dir, "/run/egress"), (self._mcp_relay_dir, "/run/mcp")):
+            if host and os.path.exists(host):
+                mounts.append((os.path.realpath(str(host)), inner))
+        return mounts
+
+    def _sandbox_path(self, path: Any) -> str:
+        """Where a host path appears inside the sandbox (unchanged without one)."""
+        if not self.config.sandbox:
+            return str(path)
+        real = os.path.realpath(str(path))
+        for host, inner in self._sandbox_mounts():
+            if real == host or real.startswith(host + "/"):
+                return inner + real[len(host):]
+        return real
 
     def _build_bwrap_cmd(self, inner_cmd: List[str]) -> List[str]:
-        """Wrap `inner_cmd` in bwrap, exposing only the harness needs.
+        """Wrap `inner_cmd` in bwrap for filesystem isolation.
 
-        Exposed: workspace rw (cwd, articles/, memory/, market.csv, model
-        outputs); _internal_dir rw (MCP signals, state.json,
-        system_prompt.md); mcp_relay_dir rw (per-agent host MCP/retrieval
-        socket); harness install ro plus backend state dirs rw (codex
-        CODEX_HOME when set, else ~/.codex; Claude ~/.claude, ~/.claude.json, ~/.cache/claude*; opencode
-        ~/.cache|.local|.config/opencode plus XDG_DATA_HOME SQLite scratch);
-        OS dirs ro (/usr, /etc, /lib*, /bin, /sbin); stripped /dev; tmpfs /tmp;
-        and /proc private by default or host_ro via sandbox_proc_mode.
+        The sandbox hides everything by default and only exposes the
+        absolute minimum the harness binary needs to run:
+          - workspace (rw, /agent/workspace) — harness cwd; articles/,
+            memory/, market.csv, plus any files the model writes
+          - mcp_relay_dir (rw, /run/mcp) — per-agent unix socket for the
+            host-side MCP server (the only path through which retrieval is
+            reachable)
+          - harness binary install tree (ro), harness state dirs (rw):
+              codex:       per-agent CODEX_HOME on local scratch (/run/codex)
+              claude_code: /agent/{claude_config (rw), mcp_config.json,
+                           system_prompt.md (ro)}
+              opencode:    ~/.cache|.local|.config/opencode plus an
+                           XDG_DATA_HOME scratch for its SQLite session DB
+                           (/run/opencode)
+          - /usr, /etc, /lib, /lib64, /bin, /sbin (ro) — OS tools/libs
+            (provides /usr/bin/python3, socat, sh, curl, etc.)
+          - /proc (fresh procfs by default, or host read-only with
+            sandbox_proc_mode="host_ro"; private PID namespace either way),
+            /dev (stripped), /tmp (tmpfs)
 
-        Hidden: the repo (MCP is host-side and harnesses are self-contained;
-        binding it exposes analysis/reports, ground-truth tables, logs/sims,
-        prior state and YAML configs/answers); .venv/sys.base_prefix
-        (no repo Python runs inside; /usr/bin/python3 is enough); search_db,
-        lancedb, and embedding_model (only host MCP `search_news` is reachable,
-        with date-capping); articles_base (only date-gated workspace hardlinks
-        are visible); FSIM_DATASET_PATH (HF labels); sibling sim dirs,
-        daily_metrics.csv, test_daily_metrics.csv, actions.jsonl, matcher.jsonl
-        in the parent output dir; and /home outside explicit harness dirs.
+        NOT bound (stays invisible to the model):
+          - the rest of _internal_dir — state.json (resolution events carry
+            the dataset split name), signals/, and the driver's logs
+          - the forecast-sim repo itself — the harness binary is
+            self-contained and the MCP server runs host-side; binding the
+            repo would expose analysis/reports/ ground-truth tables,
+            prior-run logs under logs/sims/, and other sim state
+          - .venv / sys.base_prefix — no Python is invoked inside the
+            sandbox; system /usr/bin/python3 is sufficient when needed
+          - search_db / lancedb / embedding_model — retrieval lives on the
+            host behind the MCP relay, so the harness can only search via
+            `mcp__forecast__search_news`, where date-capping is enforced
+          - articles_base — date-gating is enforced by hardlinks we placed in
+            workspace/articles; articles_base itself is unreachable
+          - FSIM_DATASET_PATH — HF dataset with resolution labels
+          - sibling sim dirs, daily_metrics.csv, test_daily_metrics.csv,
+            actions.jsonl, matcher.jsonl in parent output dir
+          - ~/.claude, ~/.claude.json, ~/.cache/claude-cli-nodejs — other
+            sessions' transcripts, prompt history and MCP logs
+          - /home outside explicitly bound harness subdirs
 
-        Bind realpaths and recreate /home when it is a symlink so aliased paths
-        resolve only to separately bound targets. Network is shared by default
-        for OpenRouter and local vLLM; network_isolation uses a private net plus
-        the host allowlist proxy/bridge.
+        The per-agent dirs are mounted at neutral paths (see _sandbox_mounts)
+        so the run dir's name (sim, model, split, timestamp) never reaches the
+        model through cwd, tool output or config paths. /proc/self/mountinfo
+        still lists bind sources; only a private procfs would hide that.
+        Install trees are bound at their realpath, and top-level symlink
+        aliases (/fast, /is/cluster/fast) are recreated via --symlink so code
+        using aliased paths still resolves.
+
+        By default, network is kept via --share-net so OpenRouter + the local
+        vLLM embedding server at 127.0.0.1:800x remain reachable. When
+        network_isolation=True, --share-net is replaced with --unshare-net
+        and outbound traffic is funnelled through the host-side allowlist
+        proxy (see _start_egress_proxy + _wrap_for_egress_bridge).
         """
-        workspace_real = real_path(self.workspace)
-        internal_real = real_path(self._internal_dir)
-
         args = [
             "bwrap",
             "--unshare-net" if self.config.network_isolation else "--share-net",
@@ -187,65 +436,76 @@ class SandboxHelpers:
             "--ro-bind-try", "/bin", "/bin",
             "--ro-bind-try", "/sbin", "/sbin",
         ]
+        # Private PID namespace in both proc modes: bwrap is its init, so
+        # background children (the egress socat bridges) die with the harness
+        # instead of outliving it and pinning the sandbox's mounts.
+        args.append("--unshare-pid")
         if self.config.sandbox_proc_mode == "new":
-            args.extend(["--unshare-pid", "--proc", "/proc"])
+            args.extend(["--proc", "/proc"])
         else:
+            # Some Condor execution environments forbid mounting a new procfs,
+            # so expose the host/job one read-only instead.
             args.extend(["--ro-bind", "/proc", "/proc"])
 
-        # Recreate aliases before binds create tmpfs DEST dirs.
-        for alias in ("/home", "/fast"):
+        # Recreate top-level path aliases BEFORE any binds whose DEST would
+        # implicitly create the alias dir as tmpfs. Each alias only resolves
+        # to paths we separately bind below, so this leaks no data.
+        # (e.g. on this cluster /home -> /lustre/home, /fast -> /lustre/fast/fast.)
+        for alias in ("/home", "/fast", "/is/cluster/fast"):
             if os.path.islink(alias):
                 target = os.readlink(alias)
                 if not os.path.isabs(target):
                     target = os.path.normpath(os.path.join(os.path.dirname(alias), target))
-                # Normalize readlink's occasional trailing slash.
+                # Strip any trailing slash that readlink may return.
                 target = target.rstrip("/") or "/"
                 args.extend(["--symlink", target, alias])
 
-        # Bind workspace and internal dir rw at realpaths to avoid alias clashes.
-        args.extend(["--bind", workspace_real, workspace_real])
-        args.extend(["--bind", internal_real, internal_real])
+        # Per-agent scratch dirs (MCP relay, egress, harness state) at their
+        # neutral in-sandbox paths. Of the agent dir itself only what the
+        # harness reads is exposed: state.json (its resolution events name
+        # the dataset split), signals/ and the driver logs stay host-side.
+        internal = os.path.realpath(str(self._internal_dir))
+        for host, inner in self._sandbox_mounts():
+            if host != internal:
+                args.extend(["--bind", host, inner])
+        exposed = [("--bind-try", "workspace"), *self.backend.exposed_files]
+        for flag, name in exposed:
+            host = os.path.join(internal, name)
+            args.extend([flag, host, self._sandbox_path(host)])
 
-        # Articles are hardlinked from articles_base; ro-bind prevents sandbox
-        # writes from corrupting sources while host-side driver writes bypass bwrap.
-        articles_dst = os.path.join(workspace_real, "articles")
-        if os.path.exists(articles_dst):
-            args.extend(["--ro-bind", articles_dst, articles_dst])
+        # Overlay workspace/articles as read-only. Articles are hardlinked from
+        # articles_base — since hardlinks share permissions with the source,
+        # a write through the hardlink would corrupt articles_base. The ro
+        # overlay blocks writes regardless. Driver writes on the host side are
+        # unaffected (they go straight to the filesystem, not through bwrap).
+        articles = os.path.realpath(str(self.workspace / "articles"))
+        if os.path.exists(articles):
+            args.extend(["--ro-bind", articles, self._sandbox_path(articles)])
 
-        # Repo, search_db, and embedding model stay hidden; host-side MCP is the
-        # only retrieval path, so date-capping cannot be bypassed by direct reads.
+        # The forecast-sim repo is intentionally NOT bound. Earlier the
+        # MCP server ran inside the sandbox and needed agents/, environment/,
+        # and the repo's .venv. The MCP server now runs host-side over the
+        # unix-socket relay (see _start_mcp_relay), and the harness binaries
+        # (codex/claude/opencode) are self-contained — none of them import
+        # repo Python. Binding the repo would re-expose analysis/reports/
+        # ground-truth tables, sibling-run logs under logs/sims/, prior-run
+        # state.json, and the YAML configs themselves, all of
+        # which would let the model recover answers without any retrieval.
 
-        # Backend owns install tree (ro) and runtime-state (rw) bind choices.
-        self._add_sandbox_harness_install_binds(args)
+        # LanceDB search_db and the embedding_model are intentionally NOT
+        # bound when sandbox=True. They live on the host alongside the
+        # MCP relay (see _start_mcp_relay); the harness reaches search via
+        # the MCP `search_news` tool only, where date-capping is enforced.
+        # Binding the index here would let the harness open lancedb
+        # directly and bypass the date filter.
 
-        home = os.path.expanduser("~")
-        for sub in self._sandbox_harness_home_subdirs():
-            p = real_path(os.path.join(home, sub))
-            if os.path.exists(p):
-                args.extend(["--bind-try", p, p])
+        # Harness binary install tree (ro) and any state dirs it needs.
+        args.extend(self.backend.install_binds())
 
-        # Per-agent XDG_DATA_HOME scratch for opencode's SQLite session DB.
-        data_home = getattr(self, "_opencode_data_home", None)
-        if data_home:
-            dh = real_path(data_home)
-            if os.path.exists(dh):
-                args.extend(["--bind", dh, dh])
-
-        # Bind per-agent egress socket dir at realpath for sandbox UNIX-CONNECT.
-        if self.config.network_isolation and self._egress_dir:
-            ed = real_path(self._egress_dir)
-            args.extend(["--bind", ed, ed])
-
-        # Bind MCP relay socket dir so `socat - UNIX-CONNECT:<sock>` reaches host MCP.
-        if self._mcp_relay_dir:
-            md = real_path(self._mcp_relay_dir)
-            if os.path.exists(md):
-                args.extend(["--bind", md, md])
-
-        # chdir to the workspace realpath, matching the bind.
-        args.extend(["--chdir", workspace_real])
+        args.extend(["--chdir", self._sandbox_path(self.workspace)])
         args.append("--")
-        # With network isolation, start TCP->Unix bridges before exec'ing.
+        # When network_isolation is on, prefix the harness with a tiny shell
+        # that brings up TCP→Unix-socket bridges before exec'ing the harness.
         if self.config.network_isolation:
             inner_cmd = self._wrap_for_egress_bridge(list(inner_cmd))
         args.extend(inner_cmd)

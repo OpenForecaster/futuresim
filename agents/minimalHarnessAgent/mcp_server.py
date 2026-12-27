@@ -31,9 +31,13 @@ def _read_json(path: Path) -> dict:
 
 
 def _write_json(path: Path, data: dict) -> None:
+    # Write-then-rename: the driver reads a signal as soon as it exists, and the
+    # next_day signal and the submissions backup are its only records of the
+    # day's predictions.
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(data, f, default=str)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, default=str))
+    tmp.replace(path)
 
 
 def _parse_date(s: Optional[str]) -> Optional[date]:
@@ -41,6 +45,8 @@ def _parse_date(s: Optional[str]) -> Optional[date]:
         return None
     return datetime.strptime(s, "%Y-%m-%d").date()
 
+
+# ── server ─────────────────────────────────────────────────────────────
 
 def _current_submission_snapshot() -> list:
     by_qid = {}
@@ -82,21 +88,19 @@ _memory_phase_active: bool = False
 _session_touched_qids: set[str] = set()
 _session_forecast_qids: set[str] = set()
 
-# Cumulative scoring tracker (mirrors BasicAgent's FeedbackHandler).
-_cumulative = {
-    "brier_sum": 0.0,
-    "tw_peer_sum": 0.0,
-    "accuracy_count": 0,
-    "resolved_count": 0,
-    "processed_qids": set(),
-}
+# Cumulative scoring tracker (mirrors BasicAgent's FeedbackHandler); filled by
+# prompt.build_feedback_recap.
+_cumulative: dict = {}
 
 
 def _reload_state() -> None:
     """Re-read state.json from internal dir and update search handler date."""
     global _state, _today_predictions, _session_touched_qids, _session_forecast_qids
     _state = _read_json(_internal_dir / "state.json")
-    _today_predictions = []
+    # A server restarted mid-day (harness relaunch or resume) picks up the
+    # day's earlier submissions from the backup submit_forecasts writes.
+    backup = _internal_dir / "signals" / f"submissions_{_state.get('current_date')}.json"
+    _today_predictions = _read_json(backup)["predictions"] if backup.exists() else []
     _session_touched_qids = set()
     _session_forecast_qids = set()
     if _search_handler is not None:
@@ -106,17 +110,19 @@ def _reload_state() -> None:
 
 def _build_new_articles_message(previous_date: Optional[date], current_date: Optional[date]) -> str:
     """Match BasicAgent's article-count wording when search can provide a count."""
+    stage_articles = bool(_state.get("stage_articles", True))
     if previous_date is None or current_date is None:
-        return (
-            "New articles are available in articles/ or via the search_news MCP tool."
-        )
+        if stage_articles:
+            return "New articles are available in articles/ or via the search_news MCP tool."
+        return "New evidence is available only via the search_news MCP tool; no local article files are staged."
 
     search_date = _parse_date(_state.get("search_current_date")) or current_date
     max_date = search_date - timedelta(days=_search_cutoff_days)
     if search_date < current_date or previous_date > max_date:
+        access = "search_news and articles/ remain" if stage_articles else "search_news remains"
         return (
             f"No new articles are available beyond the current search date "
-            f"{max_date.isoformat()}; search_news and articles/ remain capped there."
+            f"{max_date.isoformat()}; {access} capped there."
         )
 
     with contextlib.redirect_stdout(sys.stderr):
@@ -128,15 +134,24 @@ def _build_new_articles_message(previous_date: Optional[date], current_date: Opt
                 max_date=max_date,
             )
         if count is not None:
+            local_note = (
+                " New date directories are also now present in articles/."
+                if stage_articles
+                else " No local article files are staged."
+            )
             return (
                 f"{count:,} new articles have been published since your last update "
-                "and are available via the search_news tool. New date "
-                "directories are also now present in articles/."
+                f"and are available via the search_news tool.{local_note}"
             )
 
+    if stage_articles:
+        return (
+            f"New articles are available for {current_date.isoformat()} in articles/ "
+            "or via the search_news tool."
+        )
     return (
-        f"New articles are available for {current_date.isoformat()} in articles/ "
-        "or via the search_news tool."
+        f"New evidence for {current_date.isoformat()} is available only via the "
+        "search_news tool; no local article files are staged."
     )
 
 
@@ -160,17 +175,16 @@ def _ensure_search() -> None:
     if args.repo_root and args.repo_root not in sys.path:
         sys.path.insert(0, args.repo_root)
 
-    from futuresim_agents.search_tools.handler import SearchHandler
-
-    search_backend = (
+    search_db = args.search_db or os.environ.get("FSIM_SEARCH_DB", _state.get("search_db", ""))
+    search_backend = str(
         args.search_backend
         or os.environ.get("FSIM_SEARCH_BACKEND", "")
         or _state.get("search_backend", "")
+        or ""
     ).strip().lower()
+    embedding_model_path = args.embedding_model or os.environ.get("FSIM_EMBEDDING_MODEL", _state.get("embedding_model", ""))
 
-    search_db = args.search_db or os.environ.get("FSIM_SEARCH_DB", _state.get("search_db", ""))
-    if not search_backend:
-        search_backend = "lancedb" if search_db else ""
+    from futuresim_agents.search_tools.handler import SearchHandler
 
     if search_backend == "openreward":
         from futuresim_agents.search_tools.openreward import OpenRewardSearchTool
@@ -190,7 +204,6 @@ def _ensure_search() -> None:
             ),
         )
     else:
-        embedding_model_path = args.embedding_model or os.environ.get("FSIM_EMBEDDING_MODEL", _state.get("embedding_model", ""))
         if not search_db or not os.path.exists(search_db):
             return
 
@@ -299,95 +312,12 @@ def _save_active_memory_for_today() -> None:
         pass
 
 
-def _build_feedback_recap(previous_label: str, active_count: int, *, mutate: bool) -> str:
-    """Render AllQ-style resolved-question and cumulative-performance recap."""
-    events = _state.get("resolution_events", [])
-    new_events = [
-        ev for ev in events
-        if ev.get("qid") not in _cumulative["processed_qids"]
-    ]
-    if not new_events:
-        return ""
-
-    lines = [f"## RESULTS SINCE YOUR LAST SESSION ({previous_label})", ""]
-    brier_sum = _cumulative["brier_sum"]
-    tw_peer_sum = _cumulative["tw_peer_sum"]
-    accuracy_count = _cumulative["accuracy_count"]
-    resolved_count = _cumulative["resolved_count"]
-
-    for ev in new_events:
-        qid = ev.get("qid", ev.get("question_id", "?"))
-        title = ev.get("title", "")
-        gt = ev.get("ground_truth", "?")
-        agents_data = ev.get("agents", {})
-        my_stats = None
-        for _, stats in agents_data.items():
-            if isinstance(stats, dict):
-                my_stats = stats
-                break
-
-        if my_stats:
-            brier = float(my_stats.get("brier", 0))
-            tw_peer = float(my_stats.get("tw_peer", 0))
-            best_outcome = my_stats.get("best_outcome", "?")
-            best_prob = float(my_stats.get("best_prob", 0))
-            is_accurate = my_stats.get("is_accurate", False)
-            brier_sum += brier
-            tw_peer_sum += tw_peer
-            resolved_count += 1
-            if is_accurate:
-                accuracy_count += 1
-
-            agent_preds = _state.get("agent_predictions", {})
-            pred_dist = agent_preds.get(str(qid), {})
-            if pred_dist:
-                dist_items = sorted(pred_dist.items(), key=lambda kv: -kv[1])
-                dist_str = ", ".join(f"{o}: {p:.2f}" for o, p in dist_items)
-                dist_str = "{" + dist_str + "}"
-            else:
-                dist_str = f"{{{best_outcome}: {best_prob:.2f}}}"
-
-            lines.append(
-                f"- \"{title}\"\n"
-                f"  Your prediction distribution: {dist_str} | Truth: {gt}\n"
-                f"  Brier: {brier:+.2f} | TW-Score: {tw_peer:+.2f}"
-            )
-        else:
-            resolved_count += 1
-            lines.append(f"- \"{title}\" → {gt}")
-
-        if mutate:
-            _cumulative["processed_qids"].add(qid)
-
-    denom = resolved_count + active_count
-    total_preds = _state.get("total_predictions", 0)
-    if denom > 0:
-        avg_brier = brier_sum / denom
-        accuracy = accuracy_count / denom * 100
-        lines.extend([
-            "",
-            "## YOUR CUMULATIVE PERFORMANCE TILL TODAY",
-            f"- Total Predictions: {total_preds} ({resolved_count} resolved, {active_count} active)",
-            f"- accuracy: {accuracy:.1f}% | brier skill score: {avg_brier:.3f} | time weighted score: {tw_peer_sum:.2f}",
-            "  accuracy = fraction of ALL questions (resolved + active) where your top outcome matched the truth (0 credit for questions you did not predict or that have not resolved); "
-            "brier skill score = mean brier skill score across ALL questions (0 for questions you did not predict or that have not resolved); "
-            "time weighted score = sum of brier skill scores across all resolved questions, across all days you held your respective predictions",
-        ])
-
-    if mutate:
-        _cumulative["brier_sum"] = brier_sum
-        _cumulative["tw_peer_sum"] = tw_peer_sum
-        _cumulative["accuracy_count"] = accuracy_count
-        _cumulative["resolved_count"] = resolved_count
-
-    return "\n".join(lines)
-
-
 # ── tools ──────────────────────────────────────────────────────────────
 
 @mcp.tool()
 def search_news(
     query: str,
+    max_results: int = 5,
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
 ) -> str:
@@ -395,6 +325,7 @@ def search_news(
 
     Args:
         query: Search query string.
+        max_results: Maximum number of article chunks to return (default 5, max 10).
         from_date: Optional earliest article date (YYYY-MM-DD).
         to_date: Optional latest article date (YYYY-MM-DD). Capped to sim date.
     """
@@ -404,11 +335,12 @@ def search_news(
     if _search_handler is None or not _search_handler.is_available:
         return "Search is not available for this simulation run."
 
+    max_results = min(max_results, 10)
     search_type = _state.get("search_type", "hybrid")
     with contextlib.redirect_stdout(sys.stderr):
         result_text, err = _search_handler.search(
             query,
-            max_results=5,
+            max_results=max_results,
             search_type=search_type,
             min_date=_parse_date(from_date),
             max_date=_parse_date(to_date),
@@ -470,10 +402,17 @@ def submit_forecasts(question_id: str, outcomes: dict[str, float]) -> str:
     _session_touched_qids.add(question_id)
     _session_forecast_qids.add(question_id)
 
+    # Driver-side backup of the day's submissions, in signals/ outside the
+    # workspace. A restarted server reloads it, and the driver records it if
+    # the day ends without next_day.
+    cur_date = _state["current_date"]
+    signal_dir = _internal_dir / "signals"
+    _write_json(signal_dir / f"submissions_{cur_date}.json", {
+        "predictions": _current_submission_snapshot(),
+        "date": cur_date,
+    })
+
     if _state.get("submit_ends_session"):
-        cur_date = _state["current_date"]
-        signal_dir = _internal_dir / "signals"
-        signal_dir.mkdir(parents=True, exist_ok=True)
         _write_json(signal_dir / f"next_day_{cur_date}.json", {
             "predictions": _current_submission_snapshot(),
             "date": cur_date,
@@ -495,6 +434,7 @@ def next_day() -> str:
     cur_date = _state["current_date"]
 
     if _memory_tools_enabled and not _memory_phase_active:
+        from futuresim_agents.minimalHarnessAgent.prompts.prompt import build_feedback_recap
         from futuresim_agents.minimalHarnessAgent.prompts.prompt_active_memory2 import (
             build_memory_update_prompt,
         )
@@ -513,7 +453,7 @@ def next_day() -> str:
             mem_count=am.mem_count,
             meta_count=am.entry_count,
             max_meta_entries=am._max_entries,
-            resolution_recap=_build_feedback_recap(cur_date, len(_state.get("questions", [])), mutate=False),
+            resolution_recap=build_feedback_recap(_state, _cumulative, cur_date, mutate=False),
             touched_qids=sorted(_session_touched_qids),
         )
 
@@ -552,34 +492,15 @@ def next_day() -> str:
 
             # Handholding: v2/v3 append a "still-active" reminder; v3 also
             # appends an "imminent (resolves-tomorrow)" reminder.
-            if _handholding_version in ("v2", "v3"):
-                active_count = len(_state.get("questions", []))
-                response_parts.append(
-                    f"{active_count} question(s) are still active. Re-read market.csv, "
-                    "scan today's news, and resubmit any forecast where new evidence "
-                    "has shifted your view before calling next_day again. A forecast "
-                    "is never \"done\" while its question is still active."
-                )
-            if _handholding_version == "v3":
-                tomorrow_iso = (
-                    (new_date_obj + timedelta(days=1)).isoformat()
-                    if new_date_obj else None
-                )
-                imminent_qids = [
-                    q.get("qid") for q in _state.get("questions", [])
-                    if tomorrow_iso and q.get("resolution_date") == tomorrow_iso
-                ]
-                imminent_msg = (
-                    f"**IMPORTANT**: {len(imminent_qids)} question(s) resolve tomorrow ({tomorrow_iso}): "
-                    f"{imminent_qids}. Make sure your prediction on each is up-to-date before calling next_day — "
-                    "stale forecasts might hurt your performance."
-                    if imminent_qids else
-                    f"No questions resolve tomorrow ({tomorrow_iso}), but still scan for ones "
-                    "resolving soon (check the resolution_date column in market.csv)."
-                )
-                response_parts.append(imminent_msg)
+            from futuresim_agents.minimalHarnessAgent.prompts.prompt import (
+                build_feedback_recap,
+                build_handholding_reminders,
+            )
+            response_parts.extend(build_handholding_reminders(
+                _handholding_version, _state.get("questions", []), new_date_obj,
+            ))
 
-            feedback_recap = _build_feedback_recap(f"{cur_date} -> {new_date}", len(_state.get("questions", [])), mutate=True)
+            feedback_recap = build_feedback_recap(_state, _cumulative, f"{cur_date} -> {new_date}", mutate=True)
             if feedback_recap:
                 response_parts.append("\n" + feedback_recap)
 
@@ -716,8 +637,8 @@ def main():
     parser.add_argument("--workspace", default="", help="Path to CLI workspace")
     parser.add_argument("--internal-dir", default="", help="Path to internal dir (state.json, signals/)")
     parser.add_argument("--repo-root", default="", help="Repo root to add to sys.path")
-    parser.add_argument("--search-backend", default="", help="Search backend: lancedb or openreward")
     parser.add_argument("--search-db", default="", help="Path to LanceDB search index")
+    parser.add_argument("--search-backend", default="", help="Search backend override: lancedb or openreward")
     parser.add_argument("--embedding-model", default="", help="Path to embedding model")
     parser.add_argument("--openreward-search-url", default="", help="OpenReward search endpoint override")
     parser.add_argument("--openreward-fetch-url", default="", help="OpenReward fetch endpoint override")

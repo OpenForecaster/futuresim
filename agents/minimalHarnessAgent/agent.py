@@ -1,58 +1,37 @@
-"""Shared MinimalHarness driver for external coding-agent CLIs.
-
-The base class owns Futuresim state, workspace prep, MCP coordination,
-sandbox/egress plumbing, warmup orchestration, and cleanup. Backend subclasses
-own CLI-specific launch and resume behavior.
 """
+MinimalHarnessAgent — forecasting agent that delegates each simulation day to a
+harness CLI (see ``backends/`` for the supported harnesses).
 
+The first call to act() spawns the harness + its MCP server.  Later calls
+either signal the MCP server (via a file-based continue signal) so a still-running
+session moves on to the next day, or relaunch the harness when its backend
+exits after each day.
+"""
 import json
 import logging
+import os
+import shutil
+import signal
 import subprocess
 import time
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from futuresim_agents.base import BaseAgent
-from futuresim_agents.minimalHarnessAgent.config import MinimalHarnessConfig
-from futuresim_agents.minimalHarnessAgent.mcp_helpers import McpHelpers
-from futuresim_agents.minimalHarnessAgent.prompts.prompt import build_system_prompt
-from futuresim_agents.minimalHarnessAgent.sandbox import SandboxHelpers
-from futuresim_agents.minimalHarnessAgent.state import StateHelpers
+from futuresim_agents.minimalHarnessAgent.backends import BACKENDS
+from futuresim_agents.minimalHarnessAgent.config import FULL_PROMPT_MODES, MinimalHarnessConfig
+from futuresim_agents.minimalHarnessAgent.sandbox import SandboxMixin
+from futuresim_agents.minimalHarnessAgent.warmup import WarmupMixin
+from futuresim_agents.minimalHarnessAgent.workspace import WorkspaceMixin
+from futuresim_agents.minimalHarnessAgent.prompts.prompt import build_feedback_recap, build_handholding_reminders
 from environment.interfaces import PredictionSubmission
 
 logger = logging.getLogger(__name__)
 
 
-class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
-    """Shared driver for external coding-agent forecast harnesses.
-
-    Direct construction dispatches to the backend subclass named by
-    ``config.harness_backend``. Subclasses own CLI-specific launch/resume
-    behavior; this base class owns simulation state, workspace prep, MCP
-    coordination, warmup orchestration, and cleanup.
-    """
-
-    def __new__(cls, agent_id: str, config: MinimalHarnessConfig, *args, **kwargs):
-        if cls is MinimalHarnessAgent:
-            backend = getattr(config, "harness_backend", "claude_code")
-            if backend == "claude_code":
-                from futuresim_agents.minimalHarnessAgent.claude_code_agent import ClaudeCodeAgent
-
-                cls = ClaudeCodeAgent
-            elif backend == "opencode":
-                from futuresim_agents.minimalHarnessAgent.opencode_agent import OpenCodeAgent
-
-                cls = OpenCodeAgent
-            elif backend == "codex":
-                from futuresim_agents.minimalHarnessAgent.codex_agent import CodexAgent
-
-                cls = CodexAgent
-            else:
-                raise ValueError(
-                    f"Unknown harness_backend={backend!r}; expected 'claude_code', 'opencode', or 'codex'."
-                )
-        return super().__new__(cls)
+class MinimalHarnessAgent(SandboxMixin, WorkspaceMixin, WarmupMixin, BaseAgent):
+    """Forecasting agent backed by a native coding-agent harness (self.backend)."""
 
     def __init__(
         self,
@@ -66,14 +45,20 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         self.config = config
         self.search_tool = search_tool
         # agent_dir is the top-level agent directory.
-        # _internal_dir: driver/MCP coordination (signals, mcp_config, logs).
-        # workspace: CLI working directory; only agent-visible files live here.
+        # _internal_dir: driver/MCP coordination (signals, mcp_config, logs) — CC doesn't see this.
+        # workspace: CC's working directory (--add-dir) — only what CC needs.
         self._internal_dir = Path(agent_dir)
         self.workspace = self._internal_dir / "workspace"
         self.articles_base = Path(articles_base or config.articles_base)
         self._harness_proc: Optional[subprocess.Popen] = None
+        self._stdout_log = None
+        self._stderr_log = None
         self._started = False
         self._current_date: Optional[date] = None
+        # Last session's date and the running totals behind the results recap
+        # that _next_day_suffix gives respawned backends.
+        self._previous_date: Optional[date] = None
+        self._feedback_cumulative: dict = {}
         self._resume_attempts: Dict[date, int] = {}
         self._bootstrap_applied: bool = False
 
@@ -96,6 +81,12 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         self._mcp_relay_sock: Optional[Path] = None
         self._mcp_bridge_wrapper: Optional[Path] = None
 
+        if self.config.harness_backend not in BACKENDS:
+            raise ValueError(
+                f"harness_backend must be one of {sorted(BACKENDS)} "
+                f"(got {self.config.harness_backend!r})."
+            )
+        self.backend = BACKENDS[self.config.harness_backend](self)
         if self.config.network_isolation and not self.config.sandbox:
             raise ValueError("network_isolation=True requires sandbox=True.")
         if self.config.sandbox_proc_mode not in {"new", "host_ro"}:
@@ -104,51 +95,26 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
                 f"(got {self.config.sandbox_proc_mode!r})."
             )
 
-        # Per-day initial prompt for fresh-context backend launches.
+        # Full task prompt for the fresh-session modes, set per day by
+        # _build_active_memory_prompt and per question by the warmup.
         self._initial_prompt_override: Optional[str] = None
 
-        # active_memory / active_memory2 mode wiring.
-        if self.config.prompt_mode in ("active_memory", "active_memory2"):
-            if self.config.harness_backend not in ("codex", "claude_code", "opencode"):
-                raise ValueError(
-                    f"prompt_mode={self.config.prompt_mode!r} requires harness_backend in "
-                    "{'codex', 'claude_code', 'opencode'} "
-                    f"(got {self.config.harness_backend!r})."
-                )
-            if self.config.harness_backend == "codex" and self.config.codex_resume:
-                raise ValueError(
-                    f"prompt_mode={self.config.prompt_mode!r} requires codex_resume=False; "
-                    "this mode delivers AllQ-style fresh-context-per-day with "
-                    "memory files, not a persistent codex thread."
-                )
-            if self.config.harness_backend == "claude_code" and self.config.claude_code_resume:
-                raise ValueError(
-                    f"prompt_mode={self.config.prompt_mode!r} requires claude_code_resume=False; "
-                    "this mode delivers fresh-context-per-day with memory files, "
-                    "not a persistent claude session."
-                )
-            # Stateful feedback aggregator (shared across days, dedups on qid).
-            from futuresim_agents.basicAgent.feedback import FeedbackHandler
-            self._feedback_handler: Optional[FeedbackHandler] = FeedbackHandler(self.agent_id)
-        elif self.config.prompt_mode in {"warmup", "static_search"}:
-            if self.config.harness_backend != "codex":
-                raise ValueError(
-                    f"prompt_mode={self.config.prompt_mode!r} currently requires harness_backend='codex' "
-                    f"(got {self.config.harness_backend!r})."
-                )
-            if self.config.codex_resume:
-                raise ValueError(
-                    f"prompt_mode={self.config.prompt_mode!r} requires codex_resume=False; each question "
-                    "gets a fresh Codex session."
-                )
-            self._feedback_handler = None
-        elif self.config.prompt_mode not in ("default", "no_memory", "max_search"):
+        if self.config.prompt_mode not in ("default", "no_memory", "max_search", *FULL_PROMPT_MODES):
             raise ValueError(
                 f"Unknown prompt_mode={self.config.prompt_mode!r}; "
                 "expected 'default', 'no_memory', 'max_search', 'active_memory', 'warmup', 'static_search', or 'active_memory2'."
             )
-        else:
-            self._feedback_handler = None
+        if self.config.prompt_mode in FULL_PROMPT_MODES and not self.backend.fresh_session_modes:
+            fresh = sorted(name for name, b in BACKENDS.items() if b.fresh_session_modes)
+            raise ValueError(
+                f"prompt_mode={self.config.prompt_mode!r} requires harness_backend in "
+                f"{fresh} (got {self.config.harness_backend!r})."
+            )
+        self._feedback_handler = None
+        if self.config.prompt_mode in ("active_memory", "active_memory2"):
+            # Stateful feedback aggregator (shared across days, dedups on qid).
+            from futuresim_agents.basicAgent.feedback import FeedbackHandler
+            self._feedback_handler = FeedbackHandler(self.agent_id)
         self.warmed_up = False
 
         if self.config.handholding_version is None:
@@ -182,6 +148,8 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
 
     def article_workspace_config(self) -> Dict[str, Any]:
         """Describe this agent's article workspace for environment-owned staging."""
+        if not self.config.stage_articles:
+            return {}
         return {
             "articles_base": str(self.articles_base) if self.articles_base else "",
             "articles_dir": str(self.workspace / "articles"),
@@ -191,120 +159,6 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
             "start_date": self.config.start_date,
         }
 
-    # ── Backend hooks ──────────────────────────────────────────────────
-    # Optional hooks default to no-op/False so backends only override real differences.
-
-    def _respawns_each_day(self) -> bool:
-        return False
-
-    def _prepare_harness_launch(self) -> None:
-        pass
-
-    def _start_harness(self) -> None:
-        raise NotImplementedError
-
-    def _resume_harness(self, current_date: date) -> bool:
-        raise NotImplementedError
-
-    def _after_next_day(self, current_date: date) -> None:
-        pass
-
-    def _next_day_returns_immediately(self) -> bool:
-        return False
-
-    def _after_next_day_signal(self, current_date: date, timeout: float, start: float) -> None:
-        pass
-
-    def _add_sandbox_harness_install_binds(self, args: List[str]) -> None:
-        pass
-
-    def _sandbox_harness_home_subdirs(self) -> Tuple[str, ...]:
-        return ()
-
-    @staticmethod
-    def _scan_jsonl_for_field(
-        path: Path,
-        predicate: Callable[[Dict[str, Any]], bool],
-        field: str,
-        *,
-        last_match: bool = False,
-    ) -> Optional[str]:
-        if not path.exists():
-            return None
-        matched = None
-        with open(path) as f:
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict) or not predicate(event):
-                    continue
-                value = event.get(field)
-                if not value:
-                    continue
-                if not last_match:
-                    return value
-                matched = value
-        return matched
-
-    def _close_harness_logs(self) -> None:
-        for f in (getattr(self, "_stdout_log", None), getattr(self, "_stderr_log", None)):
-            if f and not f.closed:
-                f.close()
-
-    def _launch_harness_process(
-        self,
-        cmd: List[str],
-        *,
-        stdout_log_name: str,
-        stderr_log_name: str,
-        env: Dict[str, str],
-        label: str,
-    ) -> None:
-        self._close_harness_logs()
-        log_stdout = open(self._internal_dir / stdout_log_name, "a")
-        log_stderr = open(self._internal_dir / stderr_log_name, "a")
-
-        launch_cmd = self._maybe_sandbox(cmd)
-        popen_cwd = None if self.config.sandbox else str(self.workspace)
-        debug_path = self._internal_dir / f"{label}_launch.json"
-        try:
-            with open(debug_path, "w") as f:
-                json.dump({
-                    "cmd": launch_cmd,
-                    "cwd": popen_cwd,
-                    "codex_home": env.get("CODEX_HOME", ""),
-                    "sandbox": bool(self.config.sandbox),
-                    "network_isolation": bool(self.config.network_isolation),
-                    "sandbox_proc_mode": self.config.sandbox_proc_mode,
-                }, f, indent=2)
-        except OSError:
-            logger.warning("failed to write harness launch debug file", exc_info=True)
-
-        logger.info(
-            "Starting %s%s%s: %s",
-            label,
-            " [sandboxed]" if self.config.sandbox else "",
-            " [net-isolated]" if self.config.network_isolation else "",
-            " ".join(launch_cmd),
-        )
-        try:
-            self._harness_proc = subprocess.Popen(
-                launch_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_stdout,
-                stderr=log_stderr,
-                cwd=popen_cwd,
-                env=env,
-            )
-        except Exception:
-            log_stdout.close()
-            log_stderr.close()
-            raise
-        self._stdout_log = log_stdout
-        self._stderr_log = log_stderr
-
     # ── BaseAgent contract ─────────────────────────────────────────────
 
     def act(
@@ -313,7 +167,7 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         forecast_interface: Any,
         current_date: date,
     ) -> List[Dict[str, Any]]:
-        self._current_date = current_date
+        self._previous_date, self._current_date = self._current_date, current_date
 
         if (
             self.config.prompt_mode in {"warmup", "static_search"}
@@ -325,12 +179,25 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
             return []
 
         # Internal dirs (driver/MCP coordination — harness doesn't see these).
-        for d in ("signals",):
-            (self._internal_dir / d).mkdir(parents=True, exist_ok=True)
+        signal_dir = self._internal_dir / "signals"
+        signal_dir.mkdir(parents=True, exist_ok=True)
+        # The MCP server's submissions backup covers a single day; a day re-run
+        # after a resume starts without it.
+        for old in signal_dir.glob("submissions_*.json"):
+            old.unlink(missing_ok=True)
 
         # Workspace dirs (harness' working directory — only what the harness needs).
-        for d in ("memory", "articles"):
-            (self.workspace / d).mkdir(parents=True, exist_ok=True)
+        (self.workspace / "memory").mkdir(parents=True, exist_ok=True)
+        articles_dir = self.workspace / "articles"
+        if self.config.stage_articles:
+            # The env stages date-visible files here in begin_day.
+            articles_dir.mkdir(parents=True, exist_ok=True)
+        elif articles_dir.is_symlink() or articles_dir.is_file():
+            # A resumed run may contain files staged before search-only mode was
+            # enabled. Remove only this run-local view; never touch articles_base.
+            articles_dir.unlink()
+        elif articles_dir.exists():
+            shutil.rmtree(articles_dir)
 
         # 0. Bootstrap from fixedWarmup only on the true first sim day.
         # Env-level resumes may start mid-run with copied memory already present.
@@ -362,27 +229,36 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         if self.config.network_isolation:
             self._start_egress_proxy()
 
-        # 3b. If sandboxed, start the host-side MCP relay so search_db and
+        # 3c. If sandboxed, start the host-side MCP relay so search_db and
         # the embedding model stay out of the sandbox. The harness reaches
         # MCP only via the bind-mounted unix socket. Idempotent.
         if self.config.sandbox:
             self._start_mcp_relay()
 
-        # Backends decide whether their CLI process is persistent or
-        # per-day. Codex always respawns; Claude Code/OpenCode respawn only
-        # for fresh-context prompt modes.
-        respawn_per_day = self._respawns_each_day()
+        # Backends whose CLI exits after each day (codex) are relaunched every
+        # day, with a fresh MCP server. claude_code and opencode keep one
+        # long-lived process whose next_day blocks until the continue signal
+        # below. In
+        # active_memory{,2} and no_memory modes the fresh-session backends also
+        # relaunch per day so each day starts with a fresh conversation:
+        # active_memory bridges state through structured memory files,
+        # active_memory2 through MCP memory tools backed by the same files, and
+        # no_memory has no bridge.
+        respawn_per_day = self.backend.returns_immediately or (
+            self.backend.fresh_session_modes
+            and self.config.prompt_mode in ("active_memory", "active_memory2", "no_memory")
+        )
 
         if not self._started or respawn_per_day:
             if respawn_per_day and self._started:
                 # Reap the previous day's harness if still alive (should have
-                # exited after writing next_day, but be defensive).
+                # exited after writing next_day, but be defensive). Signal the
+                # whole group, not just the tracked process: the CLI is not
+                # necessarily the process holding day-scoped resources, so
+                # killing it alone leaves those behind — the same reason
+                # _wait_for_next_day's drain path uses the group.
                 if self._harness_proc and self._harness_proc.poll() is None:
-                    self._harness_proc.terminate()
-                    try:
-                        self._harness_proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        self._harness_proc.kill()
+                    self._terminate_harness_group()
                 # Clear stale next_day signals so _wait_for_next_day blocks
                 # until the freshly-spawned harness writes a new one.
                 signal_dir = self._internal_dir / "signals"
@@ -397,8 +273,7 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
                 self._build_active_memory_prompt(forecast_interface, current_date)
             else:
                 self._write_system_prompt(forecast_interface)
-            self._prepare_harness_launch()
-            self._start_harness()
+            self.backend.start()
             self._started = True
         else:
             # Subsequent days for persistent backends — unblock the MCP
@@ -408,7 +283,8 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         # 4. Wait for the harness to call next_day (MCP server writes signal).
         predictions = self._wait_for_next_day(current_date)
 
-        self._after_next_day(current_date)
+        # Copy transcripts kept on node-local scratch into the run dir.
+        self.backend.after_day()
 
         # 5. Submit predictions to the environment.
         actions: List[Dict[str, Any]] = []
@@ -429,165 +305,129 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         forecast_interface.next_day()
         return actions
 
-    def _terminate_harness_process(self) -> None:
-        if self._harness_proc and self._harness_proc.poll() is None:
-            self._harness_proc.terminate()
-            try:
-                self._harness_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._harness_proc.kill()
-        self._harness_proc = None
-        self._close_harness_logs()
+    # ── state / config writers ─────────────────────────────────────────
 
-    def _write_system_prompt(self, forecast_interface: Any = None) -> None:
-        source_context = ""
-        source_name = "openforesight"
-        num_questions = 0
-        num_active = 0
-        num_resolved = 0
-        new_articles_count = None
-        last_active_date = None
-        next_active_date = None
-        if forecast_interface is not None:
-            source_context = getattr(forecast_interface, "source_context", "")
-            source_name = getattr(forecast_interface, "source_name", "openforesight")
-            questions = forecast_interface.list_questions()
-            num_active = len(questions)
-            num_resolved = len(getattr(forecast_interface, "resolved_questions", []))
-            num_questions = num_active + num_resolved
-            last_active_date = getattr(forecast_interface, "last_active_date", None)
-            next_active_date = getattr(forecast_interface, "next_active_date", None)
-            prompt_date = self._current_date or self.config.start_date
-            new_articles_count = self._count_new_articles(last_active_date, prompt_date)
-        if self.config.prompt_mode == "no_memory":
-            from futuresim_agents.minimalHarnessAgent.prompts.prompt_no_memory import (
-                build_system_prompt as _build_system_prompt,
-            )
-        else:
-            _build_system_prompt = build_system_prompt
-        prompt_kwargs = dict(
-            workspace=str(self.workspace),
-            current_date=self._current_date or self.config.start_date,
-            start_date=self.config.start_date or self._current_date,
-            end_date=self.config.end_date or self._current_date,
-            source_context=source_context,
-            source_name=source_name,
-            num_questions=num_questions,
-            num_active=num_active,
-            num_resolved=num_resolved,
-            max_outcomes_per_question=self.config.max_outcomes_per_question,
-            search_cutoff_days=self.config.search_cutoff_days,
-            timegap_days=self.config.timegap_days,
-            new_articles_count=new_articles_count,
-            last_active_date=last_active_date,
-            next_active_date=next_active_date,
-            handholding_version=self.config.handholding_version,
-        )
-        if self.config.prompt_mode != "no_memory":
-            prompt_kwargs["prompt_mode"] = self.config.prompt_mode
-        prompt = _build_system_prompt(**prompt_kwargs)
-        prompt_path = self._internal_dir / "system_prompt.md"
-        with open(prompt_path, "w") as f:
-            f.write(prompt)
+    @staticmethod
+    def _to_iso(d) -> str:
+        """Convert a date, datetime, or string to ISO date string."""
+        if d is None:
+            return ""
+        if hasattr(d, "isoformat"):
+            return d.isoformat()
+        return str(d)
 
-    def _build_active_memory_prompt(
-        self, forecast_interface: Any, current_date: date
+    def _write_state(
+        self,
+        forecast_interface: Any,
+        current_date: date,
+        questions_override: Optional[List[Any]] = None,
+        search_current_date: Optional[date] = None,
     ) -> None:
-        """Compose the per-day active_memory{,2} user prompt for backend launch.
-
-        Mirrors BasicAgent / AllQAgent daily prompt construction:
-          - feedback aggregated via FeedbackHandler (cumulative across days),
-          - prior day's meta-insight index loaded from disk via ActiveMemory,
-          - AllQ "already-predicted" reminder with current predicted/active counts.
-
-        prompt_mode="active_memory2" routes to prompts.prompt_active_memory2.build_daily_prompt,
-        which advertises the MCP memory tools instead of native filesystem reads/writes.
-        """
-        if self.config.prompt_mode == "active_memory2":
-            from futuresim_agents.minimalHarnessAgent.prompts.prompt_active_memory2 import build_daily_prompt
-        else:
-            from futuresim_agents.minimalHarnessAgent.prompts.prompt_active_memory import build_daily_prompt
-        from futuresim_agents.utils.memory import ActiveMemory
-
-        source_context = getattr(forecast_interface, "source_context", "") or ""
-        source_name = getattr(forecast_interface, "source_name", "openforesight")
-        questions = forecast_interface.list_questions()
-        num_active = len(questions)
-        num_resolved = len(getattr(forecast_interface, "resolved_questions", []))
-        num_questions = num_active + num_resolved
-        last_active_date = getattr(forecast_interface, "last_active_date", None)
-        if last_active_date is None:
-            last_active_date = self._find_latest_memory_date_before(current_date)
-        next_active_date = getattr(forecast_interface, "next_active_date", None)
-        new_articles_count = self._count_new_articles(last_active_date, current_date)
-
-        # Feedback (consumes resolution_events from the env; dedups on qid).
-        assert self._feedback_handler is not None
-        feedback_data = self._feedback_handler.generate_feedback(
-            forecast_interface, current_date, inference_provider=None
+        """Serialize simulation state for the MCP server."""
+        questions = []
+        visible_questions = (
+            questions_override
+            if questions_override is not None
+            else forecast_interface.list_questions()
         )
-        feedback_text = self._feedback_handler.format_feedback(
-            feedback_data, show_tw_peer=False
-        )
+        for q in visible_questions:
+            questions.append({
+                "qid": q.qid,
+                "title": q.title,
+                "background": q.background,
+                "resolution_criteria": q.resolution_criteria,
+                "answer_type": q.answer_type,
+                "resolution_date": str(q.resolution_date) if q.resolution_date else None,
+                "options": q.options,
+            })
 
-        # Prior-day meta-insight index from memory/{prev}/meta.yaml on disk.
-        meta_index = ""
-        am = ActiveMemory(self.agent_id, memory_dir=str(self.workspace))
-        am.set_date(current_date)
-        meta_index = am.get_index() or ""
-
-        # Predicted / active counts for the AllQ reminder.
-        active_qids = {q.qid for q in questions}
-        predicted_count = 0
+        # Include agent's prediction distributions so the MCP server can show
+        # the full distribution in resolution feedback (matching BasicAgent).
+        agent_predictions = {}
         get_preds = getattr(forecast_interface, "get_agent_predictions", None)
         if callable(get_preds):
-            preds = get_preds(self.agent_id) or {}
-            predicted_count = sum(1 for qid in preds.keys() if qid in active_qids)
+            try:
+                raw = get_preds(self.agent_id) or {}
+                for qid, record in raw.items():
+                    if isinstance(record, dict) and record.get("outcomes"):
+                        agent_predictions[qid] = record["outcomes"]
+            except Exception:
+                pass
 
-        # Questions resolving tomorrow — surfaced inline in the cadence section.
-        tomorrow = current_date + timedelta(days=1)
-        imminent_qids = [
-            q.qid for q in questions
-            if getattr(q, "resolution_date", None) == tomorrow
-        ]
+        # Count total active predictions.
+        total_predictions = len(agent_predictions)
 
-        prompt = build_daily_prompt(
-            current_date=current_date,
-            start_date=self.config.start_date or current_date,
-            end_date=self.config.end_date or current_date,
-            last_active_date=last_active_date,
-            next_active_date=next_active_date,
-            source_context=source_context,
-            source_name=source_name,
-            feedback_text=feedback_text,
-            meta_index=meta_index,
-            num_questions=num_questions,
-            num_active=num_active,
-            num_resolved=num_resolved,
-            predicted_count=predicted_count,
-            active_count=num_active,
-            max_outcomes_per_question=self.config.max_outcomes_per_question,
-            search_cutoff_days=self.config.search_cutoff_days,
-            timegap_days=self.config.timegap_days,
-            new_articles_count=new_articles_count,
-            imminent_qids=imminent_qids,
+        state = {
+            "current_date": current_date.isoformat(),
+            "search_current_date": (
+                self._to_iso(search_current_date)
+                if search_current_date is not None
+                else current_date.isoformat()
+            ),
+            "start_date": self._to_iso(self.config.start_date or current_date),
+            "end_date": self._to_iso(self.config.end_date or current_date),
+            # The per-agent copy the model reads (_protect_market_csv), not the
+            # env's shared file, whose path names the run dir.
+            "market_csv": self._sandbox_path(self.workspace / "market.csv"),
+            "search_db": self.config.search_db,
+            "search_backend": self.config.search_backend,
+            "openreward_search_url": self.config.openreward_search_url,
+            "openreward_fetch_url": self.config.openreward_fetch_url,
+            "embedding_model": self.config.embedding_model,
+            "search_type": self.config.search_type,
+            "search_cutoff_days": self.config.search_cutoff_days,
+            "stage_articles": self.config.stage_articles,
+            "timeout_seconds": self.config.timeout_seconds,
+            "questions": questions,
+            "resolution_events": forecast_interface.resolution_events,
+            "agent_predictions": agent_predictions,
+            "total_predictions": total_predictions,
+            "prompt_mode": self.config.prompt_mode,
+            "submit_ends_session": self.config.prompt_mode in {"warmup", "static_search"},
+            "next_day_returns_immediately": self.backend.returns_immediately,
+            "max_outcomes_per_question": int(self.config.max_outcomes_per_question),
+        }
+        state_path = self._internal_dir / "state.json"
+        with open(state_path, "w") as f:
+            json.dump(state, f, indent=2, default=str)
+
+    def _next_day_suffix(self) -> str:
+        """v2/v3 day-advance reminders + results recap for the respawn-per-day backends.
+
+        Backends that block inside next_day() receive these as that call's
+        return value. codex returns early and is respawned, so nothing ever
+        reads them out of the MCP server — the text has to ride along in the new
+        day's prompt instead.
+        Reads back the state.json this driver just wrote so the question list
+        matches exactly what the agent will see.
+        """
+        state_path = self._internal_dir / "state.json"
+        if not state_path.exists():
+            return ""
+        state = json.loads(state_path.read_text())
+        parts = build_handholding_reminders(
+            self.config.handholding_version,
+            state.get("questions", []),
+            self._current_date,
         )
-        # Persist for debugging / offline review.
-        prompt_path = (
-            self._internal_dir
-            / f"{self.config.prompt_mode}_prompt_{current_date.isoformat()}.md"
+        label = (
+            f"{self._previous_date} -> {self._current_date}"
+            if self._previous_date else str(self._current_date)
         )
-        with open(prompt_path, "w") as f:
-            f.write(prompt)
-        self._initial_prompt_override = prompt
+        recap = build_feedback_recap(state, self._feedback_cumulative, label, mutate=True)
+        return ("\n\n" + "\n".join(parts) if parts else "") + ("\n\n" + recap if recap else "")
+
+    # ── signal coordination ────────────────────────────────────────────
 
     def _wait_for_next_day(self, current_date: date) -> List[Dict[str, Any]]:
         """Poll for the MCP server's next_day signal, then return predictions.
 
         The signal file is the authoritative snapshot from _today_predictions
-        at the moment next_day was called.
+        at the moment next_day was called. A day that ends without one (the
+        harness died or timed out) records the MCP server's submissions backup.
         """
         signal_path = self._internal_dir / "signals" / f"next_day_{current_date.isoformat()}.json"
+        backup_path = self._internal_dir / "signals" / f"submissions_{current_date.isoformat()}.json"
         poll_interval = 1.0
         timeout = self.config.timeout_seconds
         start = time.time()
@@ -597,30 +437,63 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         while not signal_path.exists():
             # Check if harness process died.
             if self._harness_proc and self._harness_proc.poll() is not None:
-                backend = self.config.harness_backend
                 attempts = self._resume_attempts.get(current_date, 0)
-                resumed = False
-                if attempts < MAX_RESUMES_PER_DAY:
-                    resumed = self._resume_harness(current_date)
-                if resumed:
+                if attempts < MAX_RESUMES_PER_DAY and self.backend.resume(current_date):
                     self._resume_attempts[current_date] = attempts + 1
                     continue
                 logger.error(
                     "%s exited with code %d before signaling next_day "
-                    "(resume attempts=%d)",
-                    backend, self._harness_proc.returncode, attempts,
+                    "(resume attempts=%d); recording the forecasts it submitted",
+                    self.backend.name, self._harness_proc.returncode, attempts,
                 )
-                return []
+                return self._read_predictions(backup_path)
             if time.time() - start > timeout:
-                logger.error("Timeout waiting for next_day signal on %s", current_date)
-                return []
+                logger.error(
+                    "Timeout waiting for next_day signal on %s; recording the "
+                    "forecasts submitted so far", current_date,
+                )
+                return self._read_predictions(backup_path)
             time.sleep(poll_interval)
 
-        self._after_next_day_signal(current_date, timeout, start)
+        # Backends that exit after next_day get a short drain so the day's
+        # session/transcript files are fully written before the next launch.
+        if (
+            self.backend.returns_immediately
+            and self._harness_proc
+            and self._harness_proc.poll() is None
+        ):
+            drain_timeout = min(30.0, max(0.0, timeout - (time.time() - start)))
+            try:
+                self._harness_proc.wait(timeout=drain_timeout)
+            except subprocess.TimeoutExpired:
+                # The day is already over — the signal holds its predictions —
+                # so a straggler has no work left to do, and whatever still runs
+                # would hold day-scoped resources the next day's launch needs.
+                #
+                # Signal the whole process group, not just the process we
+                # spawned: the CLI may have children that outlive it. The group
+                # exists because the backends are launched with
+                # start_new_session=True.
+                logger.warning(
+                    "%s did not exit within %.1fs after next_day signal on %s; "
+                    "terminating its process group and reading the next_day "
+                    "signal anyway",
+                    self.backend.name,
+                    drain_timeout,
+                    current_date,
+                )
+                self._terminate_harness_group()
+        return self._read_predictions(signal_path)
+
+    @staticmethod
+    def _read_predictions(path: Path) -> List[Dict[str, Any]]:
+        """Predictions from a next_day signal or submissions backup ([] if absent)."""
+        if not path.exists():
+            return []
         try:
-            data = json.loads(signal_path.read_text())
+            data = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError) as exc:
-            logger.warning("Could not read next_day signal for %s: %s", current_date, exc)
+            logger.warning("Could not read %s: %s", path.name, exc)
             return []
         preds = data.get("predictions", [])
         if not isinstance(preds, list):
@@ -629,6 +502,22 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
             if isinstance(p, dict) and "qid" in p and "question_id" not in p:
                 p["question_id"] = p["qid"]
         return [p for p in preds if isinstance(p, dict)]
+
+    def _terminate_harness_group(self) -> None:
+        """SIGTERM then SIGKILL the harness's whole process group."""
+        pgid = os.getpgid(self._harness_proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        try:
+            self._harness_proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGKILL)
+            self._harness_proc.wait(timeout=10)
+        # The tracked child is reaped, but group members it left behind are not.
+        # A second SIGKILL to the group clears them; ESRCH means it is empty.
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
     def _write_continue_signal(self, current_date: date) -> None:
         """Tell the MCP server's next_day poll that a new day is ready."""
@@ -640,8 +529,15 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
             old.unlink(missing_ok=True)
 
         signal_path = signal_dir / f"continue_{current_date.isoformat()}.json"
-        with open(signal_path, "w") as f:
+        # Write then rename. The MCP server polls continue_*.json every 0.5s, and
+        # a plain open("w") let it read the file while still empty: next_day
+        # errored without reloading state, so the next day's submissions were
+        # filed under the old date and dropped (13 of 36 Q3v8 Claude Code runs).
+        # The .tmp name doesn't match the server's glob.
+        tmp_path = signal_path.with_suffix(".tmp")
+        with open(tmp_path, "w") as f:
             json.dump({"status": "day_advanced", "date": current_date.isoformat()}, f)
+        os.replace(tmp_path, signal_path)
 
     def signal_complete(self) -> None:
         """Write a simulation_complete continue signal so the MCP server's
@@ -660,6 +556,7 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
             "current_date": self._to_iso(self._current_date or date.today()),
             "start_date": self._to_iso(self.config.start_date or date.today()),
             "end_date": self._to_iso(self.config.end_date or date.today()),
+            "stage_articles": self.config.stage_articles,
             "questions": [],
             "resolution_events": [],
         }
@@ -667,8 +564,11 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
             json.dump(end_state, f, default=str)
         cur = self._to_iso(self._current_date or date.today())
         signal_path = signal_dir / f"continue_{cur}.json"
-        with open(signal_path, "w") as f:
+        # Write then rename, as in _write_continue_signal.
+        tmp_path = signal_path.with_suffix(".tmp")
+        with open(tmp_path, "w") as f:
             json.dump({"status": "simulation_complete", "date": cur}, f)
+        os.replace(tmp_path, signal_path)
 
     # ── cleanup ────────────────────────────────────────────────────────
 
@@ -678,7 +578,7 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         if self._harness_proc and self._harness_proc.poll() is None:
             logger.info(
                 "Terminating %s process (pid=%d)",
-                self.config.harness_backend, self._harness_proc.pid,
+                self.backend.name, self._harness_proc.pid,
             )
             self._harness_proc.terminate()
             try:
@@ -689,7 +589,9 @@ class MinimalHarnessAgent(StateHelpers, McpHelpers, SandboxHelpers, BaseAgent):
         self._stop_egress_proxy()
         self._stop_mcp_relay()
 
-        self._close_harness_logs()
+        for f in (self._stdout_log, self._stderr_log):
+            if f and not f.closed:
+                f.close()
 
     def __del__(self):
         self.cleanup()
