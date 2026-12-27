@@ -48,6 +48,9 @@ defaults:
   provider: "none"
   scaffold: "minimalHarness"
   harness_backend: "dsh"
+  # The Q2 v38 runs started a fresh dsh session each day (the default before
+  # dsh_persistent turned on by default).
+  dsh_persistent: false
   sandbox: true
   sandbox_proc_mode: "host_ro"
   network_isolation: true
