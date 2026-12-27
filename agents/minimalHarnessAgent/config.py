@@ -11,13 +11,18 @@ class MinimalHarnessConfig:
     timeout_seconds: int = 7200
     max_budget_usd: Optional[float] = None  # None = unconstrained
     search_db: str = ""
-    # "" (LanceDB at search_db), "lancedb" or "openreward"; see
-    # mcp_server._ensure_search.
+    # "" (LanceDB at search_db), "lancedb", "openreward", "brave", "exa",
+    # "perplexity" or "parallel"; see mcp_server._ensure_search.
     search_backend: str = ""
     # OpenReward search endpoints; empty => FSIM_OPENREWARD_{SEARCH,FETCH}_URL
     # or the public defaults.
     openreward_search_url: str = ""
     openreward_fetch_url: str = ""
+    # Run-wide cap on search_news calls the paid web backend answers, shared with
+    # subagents and kept across relaunches (mcp_server._charge_search). Only
+    # applies when search_backend is "exa", "perplexity" or "parallel" (the name
+    # predates the last two); None = unlimited.
+    max_exa_searches: Optional[int] = 3000
     embedding_model: str = ""
     search_type: str = "hybrid"
     search_cutoff_days: int = 0

@@ -69,6 +69,30 @@ FSIM_OUTPUT_BASE=/scratch/$USER/futuresim-runs \
 python scripts/run_forecast_sim.py --config configs/shared/default_sim.yaml
 ```
 
+### API key files
+
+Model and search keys can live in gitignored files under `configs/` (all listed
+in `.gitignore`). Each file sets one variable, e.g. `configs/exa_search_api.py`
+contains `EXA_API_KEY = "..."`.
+
+| File | Variable | Used by | Environment fallback |
+| --- | --- | --- | --- |
+| `configs/openrouter_api_key.py` | `OPENROUTER_API_KEY` | `opencode`, `codex`, `dsh` and `prime_agent` OpenRouter routes; `claude_code` with an `openrouter.ai` `anthropic_base_url` | `OPENROUTER_API_KEY` |
+| `configs/claude_code_auth_token.py` | `CLAUDE_CODE_OAUTH_TOKEN` | `claude_code` on the Anthropic login with `sandbox: true` (create it with `claude setup-token`) | `CLAUDE_CODE_OAUTH_TOKEN` |
+| `configs/glm_api_key.py` | `GLM_API_KEY` | z.ai routes: `claude_code`, `dsh`, `prime_agent` with `prime_agent_provider: zai` | `GLM_API_KEY`, then `ANTHROPIC_AUTH_TOKEN` (`claude_code`) or `ZAI_API_KEY` (`dsh`, `prime_agent`) |
+| `configs/deepseek_api_key.py` | `DEEPSEEK_API_KEY` | api.deepseek.com routes: `claude_code`, `dsh` | `DEEPSEEK_API_KEY`, then `ANTHROPIC_AUTH_TOKEN` (`claude_code`) |
+| `configs/tinker_api_key.py` | `TINKER_API_KEY` | Thinking Machines Tinker: `opencode` `tinker/...` models, `claude_code` with a Tinker `anthropic_base_url` | `TINKER_API_KEY` |
+| `configs/exa_search_api.py` | `EXA_API_KEY` | `search_backend: exa` | none |
+| `configs/perplexity_search_api.py` | `PERPLEXITY_SEARCH_API_KEY` | `search_backend: perplexity` | none |
+| `configs/parallel_search_api.py` | `PARALLEL_SEARCH_API_KEY` | `search_backend: parallel` | none |
+| `configs/brave_search_api.py` | `BRAVE_SEARCH_API_KEY` | `search_backend: brave` | `BRAVE_SEARCH_API_KEY`, `BRAVE_API_KEY` or three other `BRAVE_*` names (checked before the file) |
+
+For model keys the file wins over the environment. The Exa, Perplexity and
+Parallel keys are read from the file only: harness subprocesses inherit the
+driver's environment, so a key in an env var would be readable inside the
+sandbox. The OpenRouter answer matcher reads `OPENROUTER_API_KEY` from the
+environment or `.env` only, not from the file.
+
 ## Data And Search
 
 [OpenForesight](https://huggingface.co/datasets/nikhilchandak/OpenForesight)

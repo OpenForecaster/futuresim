@@ -28,6 +28,7 @@ from futuresim_agents.minimalHarnessAgent.prompts.prompt_active_memory import (
     _normalize_prompt_heading_spacing,
 )
 from futuresim_agents.minimalHarnessAgent.prompts.prompt import (
+    WEB_SEARCH_PROVIDERS,
     _build_new_articles_text,
     _get_data_notes,
     _get_scoring_section,
@@ -222,6 +223,8 @@ def build_daily_prompt(
     timegap_days: int,
     new_articles_count: Optional[int] = None,
     imminent_qids: Optional[list] = None,
+    search_backend: str = "",
+    max_exa_searches: Optional[int] = None,
     stage_articles: bool = True,
 ) -> str:
     """Build the per-day user prompt for the active_memory2 mode."""
@@ -247,14 +250,23 @@ def build_daily_prompt(
     reminder = _allq_reminder(predicted_count, active_count)
     data_notes = _get_data_notes()
 
-    search_results_desc = _search_results_description()
-    search_advice = "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    provider = WEB_SEARCH_PROVIDERS.get(str(search_backend).strip().lower())
+    search_results_desc = _search_results_description(
+        search_backend=search_backend, max_exa_searches=max_exa_searches
+    )
+    search_advice = (
+        f"You have access to date-capped {provider} web search through a search tool, "
+        "which you can use to find evidence for your forecasts."
+        if provider
+        else "You have access to a news article database which is updated **daily** through a search tool, that you can use to find evidence for your forecasts."
+    )
     cutoff_desc = "today's date"
     if search_cutoff_days > 0:
         cutoff_date = current_date - timedelta(days=search_cutoff_days)
         cutoff_desc = f"{_iso(cutoff_date)} (today - {search_cutoff_days} days)"
+    search_source = f"date-capped {provider} web results" if provider else "the news corpus"
     search_tool_line = (
-        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search the news corpus for evidence. "
+        f"- `mcp__forecast__search_news(query, from_date?, to_date?)`: search {search_source} for evidence. "
         f"`to_date` is capped at {cutoff_desc}. {search_results_desc}\n"
     )
 

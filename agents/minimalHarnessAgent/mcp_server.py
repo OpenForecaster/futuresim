@@ -12,9 +12,12 @@ up before tools are available.
 
 import argparse
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -72,6 +75,7 @@ _state_mtime: float = 0.0    # state.json mtime at last load; see _reload_state_
 _search_cutoff_days: int = 0
 _search_initialized: bool = False
 _cli_args = None              # Parsed CLI args, used by _ensure_search()
+_max_exa_searches: Optional[int] = None  # Run-wide search_news budget; None = unlimited
 # Handholding version controls how much "stay-on-it" guidance next_day appends.
 # - "v1": minimal (no extra reminders)
 # - "v2": adds "questions still active, revise stale forecasts" message
@@ -212,6 +216,8 @@ def _ensure_search() -> None:
         or _state.get("search_backend", "")
         or ""
     ).strip().lower()
+    if not search_backend and str(search_db).strip().lower() == "brave":
+        search_backend = "brave"
     embedding_model_path = args.embedding_model or os.environ.get("FSIM_EMBEDDING_MODEL", _state.get("embedding_model", ""))
 
     from futuresim_agents.search_tools.handler import SearchHandler
@@ -233,6 +239,22 @@ def _ensure_search() -> None:
                 or "https://search.openreward.ai/fetch"
             ),
         )
+    elif search_backend == "brave":
+        from futuresim_agents.search_tools.brave import BraveSearchTool
+
+        _search_tool = BraveSearchTool()
+    elif search_backend == "exa":
+        from futuresim_agents.search_tools.exa import ExaSearchTool
+
+        _search_tool = ExaSearchTool()
+    elif search_backend == "perplexity":
+        from futuresim_agents.search_tools.perplexity import PerplexitySearchTool
+
+        _search_tool = PerplexitySearchTool()
+    elif search_backend == "parallel":
+        from futuresim_agents.search_tools.parallel import ParallelSearchTool
+
+        _search_tool = ParallelSearchTool()
     else:
         if not search_db or not os.path.exists(search_db):
             return
@@ -342,6 +364,32 @@ def _save_active_memory_for_today() -> None:
         pass
 
 
+def _charge_search(delta: int) -> Optional[int]:
+    """Add `delta` to today's count in internal_dir/search_usage.json and return the run total.
+
+    Returns None, and changes nothing, when charging one more search would go
+    past `_max_exa_searches`. The counts live in a file because the sandbox
+    relay forks a fresh server per harness launch, and the file is keyed by sim
+    date so --restart_from can keep the days before the restart day. The lock
+    is node-local because Lustre run dirs have no flock; every MCP server of a
+    run sits on the driver's node.
+    """
+    path = _internal_dir / "search_usage.json"
+    lock_name = f"fsim_search_usage_{hashlib.sha1(str(path).encode()).hexdigest()[:12]}.lock"
+    with open(Path(tempfile.gettempdir()) / lock_name, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        usage = _read_json(path) if path.exists() else {}
+        total = sum(usage.values())
+        if delta > 0 and total >= _max_exa_searches:
+            return None
+        day = _state["current_date"]
+        usage[day] = usage.get(day, 0) + delta
+        tmp = path.with_suffix(".tmp")
+        _write_json(tmp, usage)
+        os.replace(tmp, path)  # never leave a half-written file behind
+        return total + delta
+
+
 # ── tools ──────────────────────────────────────────────────────────────
 
 @mcp.tool()
@@ -368,6 +416,13 @@ def search_news(
 
     max_results = min(max_results, 10)
     search_type = _state.get("search_type", "hybrid")
+    # Reserve a search before calling the backend so concurrent callers cannot
+    # overshoot the budget; refund it if the backend returns an error.
+    budget = _max_exa_searches
+    if budget is not None:
+        used = _charge_search(1)
+        if used is None:
+            return f"You have exhausted your search quota ({budget:,} searches)."
     with contextlib.redirect_stdout(sys.stderr):
         result_text, err = _search_handler.search(
             query,
@@ -377,8 +432,13 @@ def search_news(
             max_date=_parse_date(to_date),
         )
     if err:
+        if budget is not None:
+            _charge_search(-1)
         return f"Search error: {err}"
-    return result_text or "No articles found matching your query."
+    result_text = result_text or "No articles found matching your query."
+    if budget is not None:
+        result_text += f"\n\nSearches remaining: {budget - used:,} of {budget:,}"
+    return result_text
 
 
 @mcp.tool()
@@ -662,7 +722,7 @@ def _register_memory_tools() -> None:
 
 def main():
     global _workspace, _internal_dir, _search_cutoff_days, _cli_args, _handholding_version
-    global _memory_tools_enabled, _agent_id
+    global _memory_tools_enabled, _agent_id, _max_exa_searches
 
     parser = argparse.ArgumentParser(description="Forecast-sim MCP server")
     parser.add_argument("--config-file", default="",
@@ -670,8 +730,8 @@ def main():
     parser.add_argument("--workspace", default="", help="Path to CLI workspace")
     parser.add_argument("--internal-dir", default="", help="Path to internal dir (state.json, signals/)")
     parser.add_argument("--repo-root", default="", help="Repo root to add to sys.path")
-    parser.add_argument("--search-db", default="", help="Path to LanceDB search index")
-    parser.add_argument("--search-backend", default="", help="Search backend override: lancedb or openreward")
+    parser.add_argument("--search-db", default="", help="Path to LanceDB search index, or 'brave'")
+    parser.add_argument("--search-backend", default="", help="Search backend override: lancedb, openreward, brave, exa, perplexity or parallel")
     parser.add_argument("--embedding-model", default="", help="Path to embedding model")
     parser.add_argument("--openreward-search-url", default="", help="OpenReward search endpoint override")
     parser.add_argument("--openreward-fetch-url", default="", help="OpenReward fetch endpoint override")
@@ -697,6 +757,10 @@ def main():
                              "accept remote MCP servers (prime_agent).")
     parser.add_argument("--http-port", type=int, default=0,
                         help="Port to bind when --transport streamable-http.")
+    parser.add_argument("--max-exa-searches", type=int, default=None,
+                        help="Cap on search_news calls the backend answers, over the whole run "
+                             "(counted in <internal-dir>/search_usage.json). The driver passes it "
+                             "only for search_backend=exa, perplexity or parallel; omitted means unlimited.")
     args = parser.parse_args()
     if args.config_file:
         config_path = Path(args.config_file)
@@ -710,6 +774,7 @@ def main():
     if not args.workspace:
         parser.error("--workspace is required unless supplied by --config-file")
     _cli_args = args
+    _max_exa_searches = args.max_exa_searches
     _handholding_version = args.handholding_version
     _memory_tools_enabled = args.enable_memory_tools
     _agent_id = args.agent_id

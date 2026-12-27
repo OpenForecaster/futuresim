@@ -209,6 +209,8 @@ class WarmupMixin:
             max_outcomes_per_question=self.config.max_outcomes_per_question,
             search_cutoff_days=self.config.search_cutoff_days,
             static_search_text=static_search_text,
+            search_backend=self.config.search_backend,
+            max_exa_searches=self.config.max_exa_searches,
         )
         prompt_path = self._internal_dir / "warmup_prompts" / f"{self._safe_qid(q.qid)}.md"
         prompt_path.parent.mkdir(parents=True, exist_ok=True)

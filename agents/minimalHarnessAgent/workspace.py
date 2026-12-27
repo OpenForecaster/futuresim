@@ -183,6 +183,8 @@ class WorkspaceMixin:
             last_active_date=last_active_date,
             next_active_date=next_active_date,
             handholding_version=self.config.handholding_version,
+            search_backend=self.config.search_backend,
+            max_exa_searches=self.config.max_exa_searches,
             stage_articles=self.config.stage_articles,
             **mode_kwargs,
         )
@@ -271,6 +273,8 @@ class WorkspaceMixin:
             timegap_days=self.config.timegap_days,
             new_articles_count=new_articles_count,
             imminent_qids=imminent_qids,
+            search_backend=self.config.search_backend,
+            max_exa_searches=self.config.max_exa_searches,
             stage_articles=self.config.stage_articles,
         )
         # Persist for debugging / offline review.

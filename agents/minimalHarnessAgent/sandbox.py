@@ -171,6 +171,12 @@ class SandboxMixin:
 
     # ── MCP relay (sandbox=True) ───────────────────────────────────────
 
+    def _mcp_search_budget_args(self) -> List[str]:
+        backend = str(self.config.search_backend).strip().lower()
+        if backend in ("exa", "perplexity", "parallel") and self.config.max_exa_searches is not None:
+            return ["--max-exa-searches", str(self.config.max_exa_searches)]
+        return []
+
     def _mcp_tool_filter_args(self) -> List[str]:
         if self.config.prompt_mode == "static_search":
             return ["--enabled-tools", "submit_forecasts"]
@@ -198,6 +204,7 @@ class SandboxMixin:
             "--agent-id", self.agent_id,
         ]
         mcp_args.extend(self._mcp_tool_filter_args())
+        mcp_args.extend(self._mcp_search_budget_args())
         if embed_server_url:
             mcp_args.extend(["--embedding-server-url", embed_server_url])
         if self.config.prompt_mode == "active_memory2":

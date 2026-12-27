@@ -219,6 +219,19 @@ def prepare_restart_directory(source_dir: str, restart_day: str, output_dir: str
                 if copied:
                     print(f"  Copied timing stats for agent: {agent_name} ({copied} lines)")
 
+            # Exa search budget usage ({sim_date: searches}, see mcp_server._charge_search):
+            # the restarted run starts with what the source run had spent before restart_day.
+            src_usage = os.path.join(src_agent_dir, "search_usage.json")
+            if os.path.exists(src_usage):
+                with open(src_usage) as f:
+                    usage = json.load(f)
+                kept = {d: n for d, n in usage.items() if date.fromisoformat(d) < restart_date}
+                dst_agent_dir = os.path.join(output_dir, "agents", agent_name)
+                os.makedirs(dst_agent_dir, exist_ok=True)
+                with open(os.path.join(dst_agent_dir, "search_usage.json"), "w") as f:
+                    json.dump(kept, f)
+                print(f"  Copied search usage for agent: {agent_name} ({sum(kept.values())} searches)")
+
     # 2.5 Copy metrics history (before restart_day) if present.
     # Note: some runs have no CSV header; we filter by the first comma-delimited field.
     for metrics_name in ("daily_metrics.csv", "test_daily_metrics.csv"):
@@ -432,7 +445,7 @@ def create_agents_from_config(config: dict, args, output_dir: str, search_tool=N
                     'openreward_search_url', 'openreward_fetch_url',
                 ) if hasattr(args, k)},
                 **{k: config[k] for k in (
-                    'stage_articles', 'handholding_version', 'max_outcomes_per_question',
+                    'max_exa_searches', 'stage_articles', 'handholding_version', 'max_outcomes_per_question',
                     'timegap_days', 'warmup_parallelism', 'warmup_qids', 'static_search_dir',
                     'static_search_max_results',
                 ) if k in config},
@@ -881,9 +894,12 @@ def main():
     
     # Search settings
     parser.add_argument("--search_db", default="",
-                       help="Path to LanceDB directory for article search (optional)")
-    parser.add_argument("--search_backend", choices=["", "lancedb", "openreward"], default=os.getenv("FSIM_SEARCH_BACKEND", ""),
-                       help="Search backend for search_news: lancedb when --search_db is set, or openreward")
+                       help="Path to LanceDB directory for article search, or 'brave' for Brave LLM Context search")
+    parser.add_argument("--search_backend", default=os.getenv("FSIM_SEARCH_BACKEND", ""),
+                       choices=["", "lancedb", "openreward", "brave", "exa", "perplexity", "parallel"],
+                       help="Search backend for search_news: 'lancedb' (default when --search_db is a path), "
+                            "'openreward', 'brave', 'exa' (Exa Snapshot), 'perplexity' (Perplexity Time Machine), "
+                            "or 'parallel' (Parallel Lookback)")
     parser.add_argument("--embedding_model", default=EMBEDDING_MODEL_PATH,
                        help="Path to embedding model for semantic search")
     parser.add_argument("--openreward_search_url", default=os.getenv("FSIM_OPENREWARD_SEARCH_URL", ""),
@@ -1215,9 +1231,10 @@ def main():
     # Setup search tool if specified (preload embedding model)
     # Note: This comes AFTER matcher server is initialized
     search_tool = None
-    search_backend = (getattr(args, "search_backend", "") or "").strip().lower()
-    if not search_backend and args.search_db:
-        search_backend = "lancedb"
+    search_backend = str(getattr(args, "search_backend", "") or "").strip().lower()
+    search_db_value = str(getattr(args, "search_db", "") or "").strip()
+    if not search_backend and search_db_value.lower() == "brave":
+        search_backend = "brave"
     if search_backend == "openreward":
         print(f"\nSetting up OpenReward search tool...", flush=True)
         from futuresim_agents.search_tools.openreward import OpenRewardSearchTool
@@ -1231,53 +1248,88 @@ def main():
         else:
             print("  Warning: OPENREWARD_API_KEY is not set; search_news will be unavailable")
             search_tool = None
-    elif args.search_db:
+    elif args.search_db or search_backend in ("brave", "exa", "perplexity", "parallel"):
         print(f"\nSetting up search tool...", flush=True)
-        from futuresim_agents.search_tools.lancedb import LanceDBSearchTool
-        
-        # Preload embedding model for zero-latency searches
-        embedding_model = None
-        if args.embedding_model and os.path.exists(args.embedding_model):
-            print(f"  Loading embedding model: {args.embedding_model} (GPU: {args.embedding_gpu_mem:.0%})")
-            try:
-                from inference.vllm import VLLMInference
-                embedding_rope_scaling = getattr(args, "embedding_rope_scaling", None)
-                if embedding_rope_scaling is None:
-                    embedding_rope_scaling = getattr(args, "rope_scaling", None)
-                embedding_max_model_len = getattr(args, "embedding_max_model_len", None)
-                if embedding_max_model_len is None:
-                    embedding_max_model_len = args.max_model_len
-                embedding_model = VLLMInference(
-                    args.embedding_model,
-                    max_model_len=embedding_max_model_len,
-                    gpu_memory_utilization=args.embedding_gpu_mem,
-                    timeout=getattr(args, "vllm_request_timeout", 120.0),
-                    max_num_seqs=getattr(args, "vllm_max_num_seqs", 8),
-                    startup_timeout=getattr(args, "vllm_startup_timeout", 300.0),
-                    rope_scaling=embedding_rope_scaling,
-                    enable_prefix_caching=False,
-                    cuda_visible_devices=getattr(args, "aux_cuda_visible_devices", None),
+        if search_backend == "brave":
+            from futuresim_agents.search_tools.brave import BraveSearchTool
+
+            search_tool = BraveSearchTool()
+            if search_tool.is_available:
+                print("  Brave LLM Context search enabled")
+            else:
+                print("  Warning: Brave search API key not found")
+                search_tool = None
+        elif search_backend == "exa":
+            from futuresim_agents.search_tools.exa import ExaSearchTool
+
+            search_tool = ExaSearchTool()
+            if not search_tool.is_available:
+                raise RuntimeError("Exa search needs EXA_API_KEY in gitignored configs/exa_search_api.py")
+            print("  Exa search enabled (Snapshot pins pages to the search date)")
+        elif search_backend == "perplexity":
+            from futuresim_agents.search_tools.perplexity import PerplexitySearchTool
+
+            search_tool = PerplexitySearchTool()
+            if not search_tool.is_available:
+                raise RuntimeError(
+                    "Perplexity search needs PERPLEXITY_SEARCH_API_KEY in gitignored configs/perplexity_search_api.py"
                 )
-                # Force server startup and verify /v1/embeddings works.
-                warm = embedding_model.embed(["test"], use_tqdm=False)
-                if not warm:
-                    raise RuntimeError("Embedding warmup returned empty result")
-                # Publish the actual URL so child agents (esp. parallel sims with
-                # multiple vLLMs on the host) don't have to scan port ranges and
-                # can deterministically pick the right embedding server.
-                if getattr(embedding_model, "_port", None):
-                    os.environ["FSIM_EMBEDDING_URL"] = f"http://127.0.0.1:{embedding_model._port}"
-                print("  Embedding server ready (queries will use semantic/hybrid search)")
-            except Exception as e:
-                print(f"  Warning: Failed to start embedding server: {e}")
-                print("  Falling back to keyword-only search")
-        
-        search_tool = LanceDBSearchTool(args.search_db, embedding_model=embedding_model)
-        if search_tool.is_available:
-            print(f"  LanceDB connected: {args.search_db}")
+            print("  Perplexity search enabled (Time Machine pins pages to the search date)")
+        elif search_backend == "parallel":
+            from futuresim_agents.search_tools.parallel import ParallelSearchTool
+
+            search_tool = ParallelSearchTool()
+            if not search_tool.is_available:
+                raise RuntimeError(
+                    "Parallel search needs PARALLEL_SEARCH_API_KEY in gitignored configs/parallel_search_api.py"
+                )
+            print("  Parallel search enabled (Lookback pins pages to the search date)")
         else:
-            print(f"  Warning: LanceDB not available at {args.search_db}")
-            search_tool = None
+            from futuresim_agents.search_tools.lancedb import LanceDBSearchTool
+
+            # Preload embedding model for zero-latency searches
+            embedding_model = None
+            if args.embedding_model and os.path.exists(args.embedding_model):
+                print(f"  Loading embedding model: {args.embedding_model} (GPU: {args.embedding_gpu_mem:.0%})")
+                try:
+                    from inference.vllm import VLLMInference
+                    embedding_rope_scaling = getattr(args, "embedding_rope_scaling", None)
+                    if embedding_rope_scaling is None:
+                        embedding_rope_scaling = getattr(args, "rope_scaling", None)
+                    embedding_max_model_len = getattr(args, "embedding_max_model_len", None)
+                    if embedding_max_model_len is None:
+                        embedding_max_model_len = args.max_model_len
+                    embedding_model = VLLMInference(
+                        args.embedding_model,
+                        max_model_len=embedding_max_model_len,
+                        gpu_memory_utilization=args.embedding_gpu_mem,
+                        timeout=getattr(args, "vllm_request_timeout", 120.0),
+                        max_num_seqs=getattr(args, "vllm_max_num_seqs", 8),
+                        startup_timeout=getattr(args, "vllm_startup_timeout", 300.0),
+                        rope_scaling=embedding_rope_scaling,
+                        enable_prefix_caching=False,
+                        cuda_visible_devices=getattr(args, "aux_cuda_visible_devices", None),
+                    )
+                    # Force server startup and verify /v1/embeddings works.
+                    warm = embedding_model.embed(["test"], use_tqdm=False)
+                    if not warm:
+                        raise RuntimeError("Embedding warmup returned empty result")
+                    # Publish the actual URL so child agents (esp. parallel sims with
+                    # multiple vLLMs on the host) don't have to scan port ranges and
+                    # can deterministically pick the right embedding server.
+                    if getattr(embedding_model, "_port", None):
+                        os.environ["FSIM_EMBEDDING_URL"] = f"http://127.0.0.1:{embedding_model._port}"
+                    print("  Embedding server ready (queries will use semantic/hybrid search)")
+                except Exception as e:
+                    print(f"  Warning: Failed to start embedding server: {e}")
+                    print("  Falling back to keyword-only search")
+
+            search_tool = LanceDBSearchTool(args.search_db, embedding_model=embedding_model)
+            if search_tool.is_available:
+                print(f"  LanceDB connected: {args.search_db}")
+            else:
+                print(f"  Warning: LanceDB not available at {args.search_db}")
+                search_tool = None
     
     # Determine agents to create
     agents = []
