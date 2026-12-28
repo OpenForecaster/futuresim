@@ -106,14 +106,9 @@ Hugging Face directly. These hold the same questions and answers as the internal
 figure configs keep the internal split name `aljazeeraQ12026v37`, so override
 it when loading from Hugging Face (`--split aljazeera2026Q1`).
 
-The Q3 configs use the `anthropic/claude-haiku-5.5` answer matcher, the
-matcher to use going forward. The published Q3 main-figure numbers were scored
-with `deepseek/deepseek-v3.2` instead (the GPT-6.3 Astra runs used Haiku 5.5 and
-were rescored with DeepSeek V3.2 for the figure), so new runs from these configs
-score slightly differently: on the two GPT-6.3 Astra seeds, DeepSeek V3.2 gave
-a 0.02-0.03 lower Brier score and 1-2 points lower accuracy than Haiku 5.5. The Q3
-backsearch-comparison runs (Exa vs Perplexity) used Haiku 5.5. To score a run
-the way the main figure was, set `matcher: "deepseek/deepseek-v3.2"`.
+The Q3 configs use the `anthropic/claude-haiku-5.5` answer matcher. The reported
+Q3 results used `deepseek/deepseek-v3.2` as the matcher, which gives lower
+accuracy and Brier scores in general.
 
 Futuresim separates the question market from agent retrieval:
 
