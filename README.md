@@ -106,6 +106,10 @@ Hugging Face directly. These hold the same questions and answers as the internal
 figure configs keep the internal split name `aljazeeraQ12026v37`, so override
 it when loading from Hugging Face (`--split aljazeera2026Q1`).
 
+The Q3 configs use the `anthropic/claude-haiku-5.5` answer matcher. The reported
+Q3 results used `deepseek/deepseek-v3.2` as the matcher, which gives lower
+accuracy and Brier scores in general.
+
 Futuresim separates the question market from agent retrieval:
 
 - The environment owns dates, visible questions, visible article files, forecast
