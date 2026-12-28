@@ -1,0 +1,62 @@
+# Google Antigravity CLI (agy 1.5.9) + gemini-4-carbon-high (the slug sets the
+# effort) on aljazeera2026Q3v8: date-capped Exa Snapshot search with the
+# default 3000-search cap, default prompt mode, handholding v1, sandbox +
+# network isolation, one persistent agy session (next_day blocks). These are
+# the runs in the Q3 v8 backsearch comparison (Exa vs Perplexity). Auth is the
+# agy Google login's ~/.gemini/antigravity-cli/antigravity-oauth-token. Exa
+# reads its credential from the gitignored configs/exa_search_api.py.
+
+sim_name: "agy_aljazeera2026Q3v8_gemini4carbon_high_exa_persistent"
+
+start_date: "2026-07-01"
+end_date: "2026-09-30"
+resolution_start: "2026-07-01"
+resolution_end: "2026-09-30"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "nikhilchandak/OpenForesight"
+split: "futureSim2026Q3"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/exa_runs_Q3v8"
+
+search_backend: "exa"
+articles_base: "${FSIM_ARTICLES_BASE}"
+
+matching: "openrouter"
+matcher: "anthropic/claude-haiku-5.5"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  harness_backend: "agy"
+  # AgyBackend.home copies this binary per agent. The figure runs used agy 1.5.9.
+  agy_path: "${AGY_PATH}"
+  prompt_mode: "default"
+  handholding_version: "v1"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+  # Model API, the login's eligibility check (userinfo) and OAuth refresh.
+  # Telemetry (play.googleapis.com) stays blocked. Web tools are denied by
+  # the hook in AgyBackend.start (search_web is grounded server-side).
+  egress_allowlist:
+    - "daily-cloudcode-pa.googleapis.com:443"
+    - "www.googleapis.com:443"
+    - "oauth2.googleapis.com:443"
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 100
+  # submit_sim's default bound (no B200) plus the bad nodes g137 and i205.
+  requirements: 'TARGET.CUDACapability >= 8.0 && TARGET.CUDACapability < 10.0 && TARGET.CUDAGlobalMemoryMb > 70000 && !regexp("^g137[.]", TARGET.Machine) && !regexp("^i205[.]", TARGET.Machine)'
+
+agents:
+  - model: "gemini-4-carbon-high"
+    timeout_seconds: 86400
