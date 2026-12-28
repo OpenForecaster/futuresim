@@ -13,8 +13,8 @@ search_cutoff_days: 0
 timegap_days: 1
 
 dataset: "openforesight"
-dataset_path: "${FSIM_DATASET_PATH}"
-split: "aljazeera2026Q3v8"
+dataset_path: "nikhilchandak/OpenForesight"
+split: "futureSim2026Q3"
 resolved_only: false
 min_forecasters: 0
 output_base: "${FSIM_OUTPUT_BASE}/exa_runs_Q3v8"
