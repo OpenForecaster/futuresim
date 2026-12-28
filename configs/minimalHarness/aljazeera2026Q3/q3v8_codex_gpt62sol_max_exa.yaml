@@ -1,0 +1,62 @@
+# Codex CLI + GPT-6.2 Sol (max reasoning) on aljazeera2026Q3v8.
+# Same setup as q3v8_codex_gpt63astra_max_exa.yaml, only the model differs: Exa
+# Snapshot search capped at 3000 calls, subagents allowed, default prompt mode,
+# handholding v1, Codex 0.171.0. The backend rejects gpt-6.2-sol from older
+# Codex clients ("not supported when using Codex with a ChatGPT account").
+
+sim_name: "codex_aljazeera2026Q3v8_gpt62sol_max_exa"
+
+start_date: "2026-07-01"
+end_date: "2026-09-30"
+resolution_start: "2026-07-01"
+resolution_end: "2026-09-30"
+lookback_days: 7
+search_cutoff_days: 0
+timegap_days: 1
+
+dataset: "openforesight"
+dataset_path: "nikhilchandak/OpenForesight"
+split: "futureSim2026Q3"
+resolved_only: false
+min_forecasters: 0
+output_base: "${FSIM_OUTPUT_BASE}/exa_runs_Q3v8"
+
+search_backend: "exa"
+articles_base: "${FSIM_ARTICLES_BASE}"
+max_exa_searches: 3000
+
+matching: "openrouter"
+matcher: "anthropic/claude-haiku-5.5"
+
+replication_metadata:
+  requested_repeats: 3
+  repeat_ids: [0, 1, 2]
+  repeat_type: "unseeded"
+  applied_model_seed: null
+  launch_policy: "sequential"
+
+defaults:
+  provider: "none"
+  scaffold: "minimalHarness"
+  harness_backend: "codex"
+  # The figure runs used Codex 0.171.0.
+  codex_path: "${CODEX_PATH}"
+  reasoning_effort: "max"
+  prompt_mode: "default"
+  codex_resume: true
+  handholding_version: "v1"
+  sandbox: true
+  sandbox_proc_mode: "host_ro"
+  network_isolation: true
+
+resources:
+  gpus: 1
+  cpus: 16
+  memory_gb: 80
+  disk_gb: 50
+  bid: 100
+  requirements: 'TARGET.CUDACapability >= 8.0 && TARGET.CUDACapability < 10.0 && TARGET.CUDAGlobalMemoryMb > 70000 && !regexp("^g137[.]", TARGET.Machine) && !regexp("^i205[.]", TARGET.Machine)'
+
+agents:
+  - model: "gpt-6.2-sol"
+    timeout_seconds: 86400
