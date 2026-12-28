@@ -99,16 +99,12 @@ environment or `.env` only, not from the file.
 questions load from Hugging Face by default. The default config uses the
 `aljazeera2026Q1` split.
 
-The figure configs in `configs/minimalHarness/` keep the internal split names
-their runs used. Hugging Face publishes the same questions and answers under
-other names, so override `split` when loading from Hugging Face (for example
-`--split futureSim2026Q2`):
-
-| `split` in a config | Hugging Face split |
-| --- | --- |
-| `aljazeeraQ12026v37` | `aljazeera2026Q1` |
-| `aljazeera2026Q2v38` | `futureSim2026Q2` |
-| `aljazeera2026Q3v8` | `futureSim2026Q3` |
+The Q2 and Q3 figure configs (`configs/minimalHarness/aljazeera2026Q2/` and
+`aljazeera2026Q3/`) load the `futureSim2026Q2` and `futureSim2026Q3` splits from
+Hugging Face directly. These hold the same questions and answers as the internal
+`aljazeera2026Q2v38` and `aljazeera2026Q3v8` splits their runs used. The Q1
+figure configs keep the internal split name `aljazeeraQ12026v37`, so override
+it when loading from Hugging Face (`--split aljazeera2026Q1`).
 
 Futuresim separates the question market from agent retrieval:
 
